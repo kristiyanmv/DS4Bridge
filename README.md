@@ -27,7 +27,7 @@ No `.NET` runtime, no macro bloat, and no profile configuration required — wor
 - **System Tray Controls** (right-click or double-left-click tray icon):
   - **Live Status & Battery %** in tooltip and menu (`#1: DS4 v2 (<serial>) - 87%`)
   - **BT Jitter (System Info):** Live per-controller Bluetooth packet arrival jitter (`ms`)
-  - **Per-Controller & Global Ping:** Sends 5 bright white flashes + rumble pulses to identify which physical controller is which
+  - **Per-Controller & Global Ping:** Sends 5 bright white flashes, rumble pulses, and a built-in speaker chime to identify which physical controller is which
   - **Release All Controllers / Reconnect & Scan Controllers:** Cleanly unplugs virtual controllers and closes raw HID handles on demand
   - **Start with Windows:** Toggle autostart directly from the tray right-click menu
   - **Check / Install Required Drivers:** Built-in detection and installation for `ViGEmBus` and `HidHide`
@@ -111,7 +111,8 @@ DS4Bridge/
 ├── src/
 │   ├── Crc32.h / Crc32.c      # IEEE 802.3 CRC-32 with BT 0xA1 / 0xA2 / 0xA3 transaction seeds
 │   ├── Ds4Descriptors.h       # DualShock 4 report constants & USB HID descriptor
-│   └── Ds4Protocol.h / .c     # BT 0x11/0x05/0x01 <-> USB 0x01/0x02/0x05 protocol translation
+│   ├── Ds4Protocol.h / .c     # BT 0x11/0x05/0x01 <-> USB 0x01/0x02/0x05 & BT 0x17 audio report formatting
+│   └── SbcMini.h / .c         # Minimal Bluetooth A2DP SBC encoder (32 kHz, 8 subbands, 16 blocks, Joint Stereo)
 ├── installer/
 │   ├── DS4Bridge.wxs          # WiX v3 MSI definition (app, driver check/install, autostart features)
 │   └── License.rtf            # Setup license notice

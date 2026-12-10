@@ -184,3 +184,82 @@ void Ds4BuildInitialBtOutput0x11(
 
     Ds4TranslateUsbOutput0x05ToBt0x11(usbInit, sizeof(usbInit), btOut, btLen, 0x04);
 }
+
+DS4_BOOL Ds4BuildBtAudioControl0x11(
+    uint8_t* btOut,
+    size_t btLen,
+    uint8_t rumbleRight,
+    uint8_t rumbleLeft,
+    uint8_t red,
+    uint8_t green,
+    uint8_t blue,
+    uint8_t headphoneVol,
+    uint8_t speakerVol,
+    DS4_BOOL enableAudio,
+    DS4_BOOL updateVolumeLatch,
+    uint8_t pollRate)
+{
+    uint32_t crc;
+
+    if (btOut == NULL || btLen < DS4_BT_OUTPUT_REPORT_SIZE) {
+        return DS4_FALSE;
+    }
+
+    DS4_MEMZERO(btOut, DS4_BT_OUTPUT_REPORT_SIZE);
+    btOut[0] = DS4_BT_OUTPUT_REPORT_ID;
+    btOut[1] = (uint8_t)(0xC0u | (pollRate & 0x3Fu));
+    btOut[2] = enableAudio ? 0xA0u : 0x00u;
+    btOut[3] = updateVolumeLatch ? 0xF7u : 0x07u;
+    btOut[4] = 0x04u;
+    btOut[6] = rumbleRight;
+    btOut[7] = rumbleLeft;
+    btOut[8] = red;
+    btOut[9] = green;
+    btOut[10] = blue;
+
+    if (enableAudio && updateVolumeLatch) {
+        uint8_t hp = (headphoneVol > DS4_BT_AUDIO_VOLUME_MAX) ? DS4_BT_AUDIO_VOLUME_MAX : headphoneVol;
+        uint8_t spk = (speakerVol > DS4_BT_AUDIO_VOLUME_MAX) ? DS4_BT_AUDIO_VOLUME_MAX : speakerVol;
+        btOut[21] = hp;
+        btOut[22] = hp;
+        btOut[23] = 0x00u;
+        btOut[24] = spk;
+        btOut[25] = 0x85u; /* DAC audio routing latch */
+    }
+
+    crc = Ds4Crc32WithPrefix(DS4_BT_CRC_SEED_OUTPUT, btOut, DS4_BT_OUTPUT_REPORT_SIZE - 4);
+    WriteUInt32LE(btOut + (DS4_BT_OUTPUT_REPORT_SIZE - 4), crc);
+    return DS4_TRUE;
+}
+
+DS4_BOOL Ds4BuildBtAudioStream0x17(
+    uint8_t* btOut,
+    size_t btLen,
+    uint16_t frameCounter,
+    const uint8_t* sbcFrames4x109,
+    size_t sbcBytesLen,
+    DS4_BOOL headsetMode,
+    uint8_t pollRate)
+{
+    const size_t requiredSbcBytes = DS4_BT_AUDIO_FRAMES_PER_REPORT * DS4_BT_AUDIO_SBC_FRAME_SIZE;
+    uint32_t crc;
+
+    if (btOut == NULL || sbcFrames4x109 == NULL ||
+        btLen < DS4_BT_AUDIO_STREAM_REPORT_SIZE || sbcBytesLen < requiredSbcBytes) {
+        return DS4_FALSE;
+    }
+
+    DS4_MEMZERO(btOut, DS4_BT_AUDIO_STREAM_REPORT_SIZE);
+    btOut[0] = DS4_BT_AUDIO_STREAM_REPORT_ID;
+    btOut[1] = (uint8_t)(0x40u | (pollRate & 0x3Fu));
+    btOut[2] = 0xA0u;
+    btOut[3] = (uint8_t)(frameCounter & 0xFFu);
+    btOut[4] = (uint8_t)((frameCounter >> 8) & 0xFFu);
+    btOut[5] = headsetMode ? DS4_BT_AUDIO_TARGET_HEADSET : DS4_BT_AUDIO_TARGET_SPEAKER;
+
+    DS4_MEMCPY(btOut + 6, sbcFrames4x109, requiredSbcBytes);
+
+    crc = Ds4Crc32WithPrefix(DS4_BT_CRC_SEED_OUTPUT, btOut, DS4_BT_AUDIO_STREAM_REPORT_SIZE - 4);
+    WriteUInt32LE(btOut + (DS4_BT_AUDIO_STREAM_REPORT_SIZE - 4), crc);
+    return DS4_TRUE;
+}

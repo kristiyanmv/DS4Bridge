@@ -71,6 +71,38 @@ void Ds4BuildInitialBtOutput0x11(
     uint8_t blue
 );
 
+/**
+ * Builds a 78-byte Bluetooth 0x11 report that preserves rumble/lightbar while
+ * arming or disarming the DS4 audio DAC routing and setting volumes (0..0x4F).
+ */
+DS4_BOOL Ds4BuildBtAudioControl0x11(
+    uint8_t* btOut,
+    size_t btLen,
+    uint8_t rumbleRight,
+    uint8_t rumbleLeft,
+    uint8_t red,
+    uint8_t green,
+    uint8_t blue,
+    uint8_t headphoneVol,
+    uint8_t speakerVol,
+    DS4_BOOL enableAudio,
+    DS4_BOOL updateVolumeLatch,
+    uint8_t pollRate
+);
+
+/**
+ * Builds a 462-byte Bluetooth 0x17 audio stream report holding 4 SBC frames (436 bytes).
+ */
+DS4_BOOL Ds4BuildBtAudioStream0x17(
+    uint8_t* btOut,
+    size_t btLen,
+    uint16_t frameCounter,
+    const uint8_t* sbcFrames4x109,
+    size_t sbcBytesLen,
+    DS4_BOOL headsetMode,
+    uint8_t pollRate
+);
+
 #ifdef __cplusplus
 }
 #endif

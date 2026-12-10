@@ -9,6 +9,7 @@
 #include <share.h>
 #include <strsafe.h>
 #include <urlmon.h>
+#include <mmsystem.h>
 
 extern "C" {
 #include <hidsdi.h>
@@ -33,6 +34,7 @@ extern "C" {
 #include "../src/Crc32.h"
 #include "../src/Ds4Descriptors.h"
 #include "../src/Ds4Protocol.h"
+#include "../src/SbcMini.h"
 
 namespace {
 
@@ -805,10 +807,14 @@ bool EnsureHidHideCloaked(const std::vector<BtHidDeviceInfo>& devices, bool forc
     return registeredSelf;
 }
 
-bool WriteBtOutput(HANDLE hHid, USHORT outCapLen, const uint8_t* btOut78) {
-    DWORD writeLen = outCapLen >= DS4_BT_OUTPUT_REPORT_SIZE ? outCapLen : DS4_BT_OUTPUT_REPORT_SIZE;
+bool WriteBtReport(HANDLE hHid, USHORT outCapLen, const uint8_t* reportData, size_t reportLen) {
+    if (!reportData || reportLen == 0) {
+        return false;
+    }
+
+    DWORD writeLen = (outCapLen > reportLen) ? outCapLen : static_cast<DWORD>(reportLen);
     std::vector<uint8_t> buf(writeLen, 0);
-    memcpy(buf.data(), btOut78, DS4_BT_OUTPUT_REPORT_SIZE);
+    memcpy(buf.data(), reportData, reportLen);
 
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -818,13 +824,16 @@ bool WriteBtOutput(HANDLE hHid, USHORT outCapLen, const uint8_t* btOut78) {
 
     DWORD written = 0;
     BOOL ok = WriteFile(hHid, buf.data(), writeLen, &written, &ov);
-    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+    DWORD lastErr = ok ? 0 : GetLastError();
+    if (!ok && lastErr == ERROR_IO_PENDING) {
         DWORD wait = WaitForSingleObject(ov.hEvent, 1000);
         if (wait == WAIT_OBJECT_0) {
             ok = GetOverlappedResult(hHid, &ov, &written, FALSE);
+            lastErr = ok ? 0 : GetLastError();
         } else {
             CancelIoEx(hHid, &ov);
             ok = FALSE;
+            lastErr = WAIT_TIMEOUT;
         }
     }
     CloseHandle(ov.hEvent);
@@ -833,7 +842,17 @@ bool WriteBtOutput(HANDLE hHid, USHORT outCapLen, const uint8_t* btOut78) {
         return true;
     }
 
-    return HidD_SetOutputReport(hHid, buf.data(), DS4_BT_OUTPUT_REPORT_SIZE) != FALSE;
+    if (HidD_SetOutputReport(hHid, buf.data(), static_cast<ULONG>(reportLen))) {
+        return true;
+    }
+
+    g_Log.Log(L"BT WriteBtReport(id=0x%02X, len=%zu, cap=%u) failed (err=%lu).",
+        reportData[0], reportLen, static_cast<unsigned>(outCapLen), lastErr);
+    return false;
+}
+
+bool WriteBtOutput(HANDLE hHid, USHORT outCapLen, const uint8_t* btOut78) {
+    return WriteBtReport(hHid, outCapLen, btOut78, DS4_BT_OUTPUT_REPORT_SIZE);
 }
 
 class ControllerSession {
@@ -963,45 +982,202 @@ public:
             return;
         }
 
-        uint8_t btOut[DS4_BT_OUTPUT_REPORT_SIZE]{};
-        for (int pulse = 0; pulse < 5 && alive_.load() && !stopRequested_.load() && !g_Quit.load(); ++pulse) {
-            uint8_t onUsb[DS4_USB_OUTPUT_REPORT_SIZE]{};
-            onUsb[0] = DS4_USB_OUTPUT_REPORT_ID;
-            onUsb[1] = 0x07;
-            onUsb[2] = 0x04;
-            onUsb[4] = 0xC8; // right/light motor
-            onUsb[5] = 0xC8; // left/heavy motor
-            onUsb[6] = 0xFF; // bright white flash
-            onUsb[7] = 0xFF;
-            onUsb[8] = 0xFF;
+        uint8_t btCtrl[DS4_BT_OUTPUT_REPORT_SIZE]{};
+        auto sbcEnc = std::make_unique<SbcMiniEncoder>();
+        SbcMiniInit(sbcEnc.get());
 
-            if (Ds4TranslateUsbOutput0x05ToBt0x11(onUsb, sizeof(onUsb), btOut, sizeof(btOut), 0x04)) {
-                std::lock_guard<std::mutex> lock(writeMu_);
-                if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
-                    WriteBtOutput(hHid_, info_.outputReportLen, btOut);
+        // Pre-encode the entire chime sequence before streaming so audio pacing has zero CPU jitter:
+        // 3 silent pre-roll (48 ms) + 5 pulses (12 tone = 192 ms, 9 silence = 144 ms) + 2 silent tail (32 ms)
+        constexpr int kPreRollPkts = 3;
+        constexpr int kTonePkts = 12;
+        constexpr int kGapPkts = 9;
+        constexpr int kTailPkts = 2;
+        constexpr int kPulseStride = kTonePkts + kGapPkts;
+        constexpr int kTotalPkts = kPreRollPkts + (5 * kTonePkts) + (4 * kGapPkts) + kTailPkts;
+
+        const size_t reportBytes = (info_.outputReportLen > DS4_BT_AUDIO_STREAM_REPORT_SIZE)
+            ? info_.outputReportLen
+            : DS4_BT_AUDIO_STREAM_REPORT_SIZE;
+        std::vector<std::vector<uint8_t>> audioPackets(
+            kTotalPkts, std::vector<uint8_t>(reportBytes, 0));
+
+        uint8_t sbcFrames[DS4_BT_AUDIO_FRAMES_PER_REPORT * DS4_BT_AUDIO_SBC_FRAME_SIZE]{};
+        int16_t pcm[SBC_MINI_SAMPLES_PER_FRAME]{};
+        uint16_t audioFrameCounter = 0;
+        constexpr double kTwoPi = 6.28318530717958647692;
+
+        for (int pkt = 0; pkt < kTotalPkts; ++pkt) {
+            bool isTone = false;
+            int pulseIdx = 0;
+            int localPkt = 0;
+            if (pkt >= kPreRollPkts && pkt < kTotalPkts - kTailPkts) {
+                int rel = pkt - kPreRollPkts;
+                pulseIdx = rel / kPulseStride;
+                localPkt = rel % kPulseStride;
+                isTone = (pulseIdx < 5 && localPkt < kTonePkts);
+            }
+
+            const double baseFreq = (pulseIdx % 2 == 0) ? 880.0 : 1174.66;
+            const int totalToneSamples = kTonePkts * DS4_BT_AUDIO_FRAMES_PER_REPORT * SBC_MINI_SAMPLES_PER_FRAME;
+            int samplePos = localPkt * DS4_BT_AUDIO_FRAMES_PER_REPORT * SBC_MINI_SAMPLES_PER_FRAME;
+
+            for (int f = 0; f < DS4_BT_AUDIO_FRAMES_PER_REPORT; ++f) {
+                if (isTone) {
+                    for (int s = 0; s < SBC_MINI_SAMPLES_PER_FRAME; ++s, ++samplePos) {
+                        double normPos = static_cast<double>(samplePos) / static_cast<double>(totalToneSamples);
+                        double env = 1.0;
+                        if (normPos < 0.08) {
+                            env = normPos / 0.08;
+                        } else if (normPos > 0.45) {
+                            env = (1.0 - normPos) / 0.55;
+                            env *= env;
+                        }
+                        double t = static_cast<double>(samplePos) / static_cast<double>(SBC_MINI_SAMPLE_RATE);
+                        double wave = 0.72 * std::sin(kTwoPi * baseFreq * t)
+                                    + 0.28 * std::sin(kTwoPi * (baseFreq * 2.0) * t);
+                        pcm[s] = static_cast<int16_t>(16000.0 * env * wave);
+                    }
+                } else {
+                    memset(pcm, 0, sizeof(pcm));
                 }
+
+                SbcMiniEncodeMonoFrame(
+                    sbcEnc.get(),
+                    pcm,
+                    sbcFrames + (f * DS4_BT_AUDIO_SBC_FRAME_SIZE),
+                    DS4_BT_AUDIO_SBC_FRAME_SIZE);
             }
 
-            Sleep(200);
-            if (!alive_.load() || stopRequested_.load() || g_Quit.load()) {
-                break;
-            }
+            Ds4BuildBtAudioStream0x17(
+                audioPackets[pkt].data(),
+                DS4_BT_AUDIO_STREAM_REPORT_SIZE,
+                audioFrameCounter,
+                sbcFrames,
+                sizeof(sbcFrames),
+                DS4_FALSE,
+                0x04);
+            audioFrameCounter = static_cast<uint16_t>(audioFrameCounter + DS4_BT_AUDIO_FRAMES_PER_REPORT);
+        }
 
-            uint8_t offUsb[DS4_USB_OUTPUT_REPORT_SIZE]{};
-            offUsb[0] = DS4_USB_OUTPUT_REPORT_ID;
-            offUsb[1] = 0x07;
-            offUsb[2] = 0x04;
-            if (Ds4TranslateUsbOutput0x05ToBt0x11(offUsb, sizeof(offUsb), btOut, sizeof(btOut), 0x04)) {
-                std::lock_guard<std::mutex> lock(writeMu_);
-                if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
-                    WriteBtOutput(hHid_, info_.outputReportLen, btOut);
-                }
-            }
+        // Request 1 ms Windows timer resolution during Ping playback.
+        struct TimerPeriodGuard {
+            bool active = false;
+            TimerPeriodGuard() { active = (timeBeginPeriod(1) == TIMERR_NOERROR); }
+            ~TimerPeriodGuard() { if (active) timeEndPeriod(1); }
+        } timerGuard;
 
-            if (pulse < 4) {
-                Sleep(140);
+        // Arm the DS4 speaker DAC ONCE before starting the continuous 16 ms stream.
+        if (Ds4BuildBtAudioControl0x11(
+                btCtrl, sizeof(btCtrl), 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x45, DS4_TRUE, DS4_TRUE, 0x04)) {
+            std::lock_guard<std::mutex> lock(writeMu_);
+            if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
+                WriteBtOutput(hHid_, info_.outputReportLen, btCtrl);
             }
         }
+
+        // Double-buffered OVERLAPPED I/O for smooth 16.0 ms audio writes without blocking on BT ACK.
+        OVERLAPPED ovSlots[2]{};
+        HANDLE evSlots[2]{
+            CreateEventW(nullptr, TRUE, FALSE, nullptr),
+            CreateEventW(nullptr, TRUE, FALSE, nullptr)
+        };
+        bool pendingSlots[2]{ false, false };
+
+        auto waitSlot = [&](int slot) {
+            if (!pendingSlots[slot]) {
+                return;
+            }
+            if (WaitForSingleObject(evSlots[slot], 200) != WAIT_OBJECT_0) {
+                CancelIoEx(hHid_, &ovSlots[slot]);
+            } else {
+                DWORD dummy = 0;
+                GetOverlappedResult(hHid_, &ovSlots[slot], &dummy, FALSE);
+            }
+            pendingSlots[slot] = false;
+        };
+
+        LARGE_INTEGER qpcFreq{};
+        QueryPerformanceFrequency(&qpcFreq);
+        LARGE_INTEGER startTick{};
+        QueryPerformanceCounter(&startTick);
+
+        for (int pkt = 0; pkt < kTotalPkts && alive_.load() && !stopRequested_.load() && !g_Quit.load(); ++pkt) {
+            // Update flash + rumble cleanly at pulse edges without re-latching DAC volume registers.
+            if (pkt >= kPreRollPkts && pkt < kTotalPkts - kTailPkts) {
+                int rel = pkt - kPreRollPkts;
+                int pulseIdx = rel / kPulseStride;
+                int localPkt = rel % kPulseStride;
+                if (pulseIdx < 5 && localPkt == 0) {
+                    if (Ds4BuildBtAudioControl0x11(
+                            btCtrl, sizeof(btCtrl), 0xC8, 0xC8, 0xFF, 0xFF, 0xFF,
+                            0x00, 0x45, DS4_TRUE, DS4_FALSE, 0x04)) {
+                        std::lock_guard<std::mutex> lock(writeMu_);
+                        if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
+                            WriteBtOutput(hHid_, info_.outputReportLen, btCtrl);
+                        }
+                    }
+                } else if (pulseIdx < 5 && localPkt == kTonePkts) {
+                    if (Ds4BuildBtAudioControl0x11(
+                            btCtrl, sizeof(btCtrl), 0x00, 0x00, 0x00, 0x00, 0x00,
+                            0x00, 0x45, DS4_TRUE, DS4_FALSE, 0x04)) {
+                        std::lock_guard<std::mutex> lock(writeMu_);
+                        if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
+                            WriteBtOutput(hHid_, info_.outputReportLen, btCtrl);
+                        }
+                    }
+                }
+            }
+
+            const int slot = pkt & 1;
+            waitSlot(slot);
+
+            {
+                std::lock_guard<std::mutex> lock(writeMu_);
+                if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE && evSlots[slot]) {
+                    ResetEvent(evSlots[slot]);
+                    memset(&ovSlots[slot], 0, sizeof(ovSlots[slot]));
+                    ovSlots[slot].hEvent = evSlots[slot];
+                    DWORD written = 0;
+                    BOOL ok = WriteFile(
+                        hHid_,
+                        audioPackets[pkt].data(),
+                        static_cast<DWORD>(reportBytes),
+                        &written,
+                        &ovSlots[slot]);
+                    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                        pendingSlots[slot] = true;
+                    }
+                }
+            }
+
+            if (qpcFreq.QuadPart > 0) {
+                const double targetSec = static_cast<double>(pkt + 1) * 0.016;
+                const LONGLONG targetTick = startTick.QuadPart +
+                    static_cast<LONGLONG>(targetSec * static_cast<double>(qpcFreq.QuadPart));
+                LARGE_INTEGER nowTick{};
+                QueryPerformanceCounter(&nowTick);
+                double remainMs = static_cast<double>(targetTick - nowTick.QuadPart) * 1000.0 /
+                    static_cast<double>(qpcFreq.QuadPart);
+                if (remainMs >= 2.0) {
+                    Sleep(static_cast<DWORD>(remainMs - 1.0));
+                }
+                while (alive_.load() && !stopRequested_.load() && !g_Quit.load()) {
+                    QueryPerformanceCounter(&nowTick);
+                    if (nowTick.QuadPart >= targetTick) {
+                        break;
+                    }
+                    Sleep(0);
+                }
+            } else {
+                Sleep(16);
+            }
+        }
+
+        waitSlot(0);
+        waitSlot(1);
+        if (evSlots[0]) CloseHandle(evSlots[0]);
+        if (evSlots[1]) CloseHandle(evSlots[1]);
 
         if (alive_.load() && !stopRequested_.load() && hHid_ != INVALID_HANDLE_VALUE) {
             uint8_t restoreUsb[DS4_USB_OUTPUT_REPORT_SIZE]{};
@@ -1009,15 +1185,26 @@ public:
                 std::lock_guard<std::mutex> lock(stateMu_);
                 memcpy(restoreUsb, lastUsbOut_, sizeof(restoreUsb));
             }
+            if (Ds4BuildBtAudioControl0x11(
+                    btCtrl, sizeof(btCtrl),
+                    0x00, 0x00,
+                    restoreUsb[6], restoreUsb[7], restoreUsb[8],
+                    0x00, 0x00, DS4_FALSE, DS4_TRUE, 0x04)) {
+                std::lock_guard<std::mutex> lock(writeMu_);
+                if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
+                    WriteBtOutput(hHid_, info_.outputReportLen, btCtrl);
+                }
+            }
+
             restoreUsb[0] = DS4_USB_OUTPUT_REPORT_ID;
             restoreUsb[1] |= 0x07;
             restoreUsb[4] = 0x00;
             restoreUsb[5] = 0x00;
 
-            if (Ds4TranslateUsbOutput0x05ToBt0x11(restoreUsb, sizeof(restoreUsb), btOut, sizeof(btOut), 0x04)) {
+            if (Ds4TranslateUsbOutput0x05ToBt0x11(restoreUsb, sizeof(restoreUsb), btCtrl, sizeof(btCtrl), 0x04)) {
                 std::lock_guard<std::mutex> lock(writeMu_);
                 if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
-                    WriteBtOutput(hHid_, info_.outputReportLen, btOut);
+                    WriteBtOutput(hHid_, info_.outputReportLen, btCtrl);
                 }
             }
         }
