@@ -197,6 +197,30 @@ jobs:
             }
           }
 
+          # Append package & component size breakdown
+          function Format-Size([long]$bytes) {
+            if ($bytes -ge 1MB) { return ("{0:N2} MB ({1:N0} bytes)" -f ($bytes / 1MB), $bytes) }
+            return ("{0:N1} KB ({1:N0} bytes)" -f ($bytes / 1KB), $bytes)
+          }
+          $ver = "${{ steps.ver.outputs.version }}"
+          $msiItem = Get-Item "dist\DS4Bridge-v$ver-x64.msi"
+          $exeItem = Get-Item "dist\DS4BridgeApp.exe"
+          $vigemItem = Get-Item "installer\redist\ViGEmBus_1.22.0_x64_x86_arm64.exe"
+          $hidItem = Get-Item "installer\redist\HidHide_1.5.230_x64.exe"
+          $usbipItem = Get-Item "installer\redist\USBip-0.9.8.1-x64.exe"
+          $installedTotal = $exeItem.Length + $vigemItem.Length + $hidItem.Length + $usbipItem.Length
+
+          $lines.Add("")
+          $lines.Add("### Package & Size Breakdown")
+          $lines.Add("| Component | Size | Purpose |")
+          $lines.Add("| :--- | :--- | :--- |")
+          $lines.Add("| **``DS4Bridge-v$ver-x64.msi`` (Full Installer)** | $(Format-Size $msiItem.Length) | Self-contained compressed installer package |")
+          $lines.Add("| ``DS4BridgeApp.exe`` | $(Format-Size $exeItem.Length) | Native C/C++ tray app, ViGEm/SBC/DSP/USBIP audio bridge |")
+          $lines.Add("| ``ViGEmBus_1.22.0_x64_x86_arm64.exe`` | $(Format-Size $vigemItem.Length) | Bundled virtual DualShock 4 HID bus driver (auto-deleted after install) |")
+          $lines.Add("| ``HidHide_1.5.230_x64.exe`` | $(Format-Size $hidItem.Length) | Bundled raw Bluetooth HID cloaking driver (auto-deleted after install) |")
+          $lines.Add("| ``USBip-0.9.8.1-x64.exe`` | $(Format-Size $usbipItem.Length) | Bundled signed USB/IP driver (auto-deleted after install) |")
+          $lines.Add("| **Final Installed Footprint (post-cleanup)** | **$(Format-Size $exeItem.Length)** | ``DS4BridgeApp.exe`` only (``$(Format-Size $installedTotal)`` while staging) |")
+
           # Append changed files stat summary
           $lines.Add("")
           $lines.Add("### Files Changed")

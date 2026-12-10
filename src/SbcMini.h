@@ -12,10 +12,10 @@ extern "C" {
 #define SBC_MINI_CHANNELS          2
 #define SBC_MINI_SUBBANDS          8
 #define SBC_MINI_BLOCKS            16
-#define SBC_MINI_BITPOOL           48
+#define SBC_MINI_BITPOOL           50
 #define SBC_MINI_SAMPLES_PER_FRAME (SBC_MINI_SUBBANDS * SBC_MINI_BLOCKS) /* 128 */
 #define SBC_MINI_HISTORY_LEN       80
-#define SBC_MINI_FRAME_SIZE        109
+#define SBC_MINI_FRAME_SIZE        113
 
 typedef struct SbcMiniEncoder {
     double history[SBC_MINI_CHANNELS][SBC_MINI_HISTORY_LEN];
