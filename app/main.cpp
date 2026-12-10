@@ -10,6 +10,7 @@
 #include <strsafe.h>
 #include <urlmon.h>
 #include <mmsystem.h>
+#include <bluetoothapis.h>
 
 extern "C" {
 #include <hidsdi.h>
@@ -49,8 +50,11 @@ constexpr UINT ID_TRAY_DRIVERS = 1007;
 constexpr UINT ID_TRAY_OPEN_LOG = 1008;
 constexpr UINT ID_TRAY_EXIT = 1009;
 constexpr UINT ID_TRAY_JITTER = 1010;
+constexpr UINT ID_TRAY_DISCONNECT_ALL = 1011;
 constexpr UINT ID_TRAY_PING_ITEM_BASE = 2000;
 constexpr UINT ID_TRAY_PING_ITEM_MAX = 2064;
+constexpr UINT ID_TRAY_DISCONNECT_ITEM_BASE = 2100;
+constexpr UINT ID_TRAY_DISCONNECT_ITEM_MAX = 2164;
 
 constexpr wchar_t kWindowClassName[] = L"DS4BridgeHiddenWindow";
 constexpr wchar_t kMutexName[] = L"Local\\DS4BridgeApp_Singleton";
@@ -1464,6 +1468,219 @@ void ReleaseAllControllers() {
     RefreshStatusLabel();
 }
 
+bool TryParseBluetoothAddress(const std::wstring& text, ULONGLONG& outAddr, std::wstring& outHex12) {
+    outAddr = 0;
+    outHex12.clear();
+    for (wchar_t ch : text) {
+        if (ch == L':' || ch == L'-' || ch == L' ') {
+            continue;
+        }
+        wchar_t lower = ch;
+        if (lower >= L'A' && lower <= L'F') {
+            lower = static_cast<wchar_t>(lower - L'A' + L'a');
+        }
+        if ((lower >= L'0' && lower <= L'9') || (lower >= L'a' && lower <= L'f')) {
+            outHex12.push_back(lower);
+        } else {
+            return false;
+        }
+    }
+    if (outHex12.size() != 12) {
+        outHex12.clear();
+        return false;
+    }
+
+    ULONGLONG addr = 0;
+    for (wchar_t ch : outHex12) {
+        ULONGLONG nib = (ch <= L'9') ? static_cast<ULONGLONG>(ch - L'0') : static_cast<ULONGLONG>(10 + (ch - L'a'));
+        addr = (addr << 4) | nib;
+    }
+    outAddr = addr;
+    return true;
+}
+
+bool DisconnectBluetoothDevice(ULONGLONG btAddr, DWORD& outError) {
+    constexpr DWORD kIoctlBthDisconnectDevice = 0x0041000C; // IOCTL_BTH_DISCONNECT_DEVICE
+    outError = ERROR_SUCCESS;
+
+    BLUETOOTH_FIND_RADIO_PARAMS params{};
+    params.dwSize = sizeof(params);
+    HANDLE hRadio = nullptr;
+    HBLUETOOTH_RADIO_FIND hFind = BluetoothFindFirstRadio(&params, &hRadio);
+    if (!hFind) {
+        outError = GetLastError();
+        if (outError == ERROR_SUCCESS) {
+            outError = ERROR_DEVICE_NOT_CONNECTED;
+        }
+        return false;
+    }
+
+    bool disconnected = false;
+    DWORD lastErr = ERROR_GEN_FAILURE;
+
+    do {
+        if (hRadio && hRadio != INVALID_HANDLE_VALUE) {
+            DWORD bytesReturned = 0;
+            if (DeviceIoControl(
+                    hRadio,
+                    kIoctlBthDisconnectDevice,
+                    &btAddr,
+                    sizeof(btAddr),
+                    nullptr,
+                    0,
+                    &bytesReturned,
+                    nullptr)) {
+                disconnected = true;
+            } else {
+                DWORD err = GetLastError();
+                if (lastErr != ERROR_ACCESS_DENIED) {
+                    lastErr = err;
+                }
+            }
+            CloseHandle(hRadio);
+            hRadio = nullptr;
+        }
+    } while (!disconnected && BluetoothFindNextRadio(hFind, &hRadio));
+
+    BluetoothFindRadioClose(hFind);
+    if (!disconnected) {
+        outError = lastErr;
+    }
+    return disconnected;
+}
+
+void StopSessionByKey(const std::wstring& key) {
+    std::shared_ptr<ControllerSession> target;
+    {
+        std::lock_guard<std::mutex> lock(g_SessionsMu);
+        auto it = g_Sessions.find(key);
+        if (it != g_Sessions.end()) {
+            target = std::move(it->second);
+            g_Sessions.erase(it);
+        }
+    }
+    if (target) {
+        target->Stop();
+    }
+    RefreshStatusLabel();
+    g_DeviceChangeSignal.store(true);
+}
+
+void DisconnectSessionsAsync(std::vector<std::shared_ptr<ControllerSession>> targets) {
+    if (targets.empty()) {
+        return;
+    }
+
+    std::thread([targets = std::move(targets)]() {
+        struct PendingItem {
+            std::shared_ptr<ControllerSession> session;
+            std::wstring hex12;
+            DWORD directErr = ERROR_SUCCESS;
+        };
+
+        std::vector<PendingItem> needElevation;
+        for (const auto& session : targets) {
+            if (!session || !session->IsAlive()) {
+                continue;
+            }
+            ULONGLONG btAddr = 0;
+            std::wstring hex12;
+            if (!TryParseBluetoothAddress(session->SerialLabel(), btAddr, hex12)) {
+                g_Log.Log(L"Disconnect failed: cannot resolve Bluetooth MAC for '%s'.",
+                    session->SerialLabel().c_str());
+                continue;
+            }
+
+            DWORD directErr = ERROR_SUCCESS;
+            if (DisconnectBluetoothDevice(btAddr, directErr)) {
+                g_Log.Log(L"Disconnected Bluetooth controller %s directly.", hex12.c_str());
+                StopSessionByKey(session->Key());
+            } else {
+                g_Log.Log(L"Direct Bluetooth disconnect for %s returned error %lu.", hex12.c_str(), directErr);
+                needElevation.push_back(PendingItem{ session, hex12, directErr });
+            }
+        }
+
+        if (needElevation.empty()) {
+            return;
+        }
+
+        if (!IsProcessElevated()) {
+            std::wstring infoMsg;
+            if (needElevation.size() == 1) {
+                infoMsg =
+                    L"DS4Bridge could not disconnect controller \"" + needElevation[0].session->SerialLabel() +
+                    L"\" directly because your Windows Bluetooth driver requires Administrator permissions "
+                    L"to drop a Bluetooth connection (error " + std::to_wstring(needElevation[0].directErr) + L").\n\n"
+                    L"Click OK to approve the Administrator (UAC) prompt so DS4Bridge can disconnect "
+                    L"and power off the controller.";
+            } else {
+                infoMsg =
+                    L"DS4Bridge could not disconnect " + std::to_wstring(needElevation.size()) +
+                    L" controller(s) directly because your Windows Bluetooth driver requires Administrator permissions "
+                    L"to drop Bluetooth connections (error " + std::to_wstring(needElevation[0].directErr) + L").\n\n"
+                    L"Click OK to approve the Administrator (UAC) prompt so DS4Bridge can disconnect "
+                    L"and power off all of them.";
+            }
+
+            int choice = MessageBoxW(
+                g_Hwnd,
+                infoMsg.c_str(),
+                L"DS4Bridge - Administrator Permission Needed",
+                MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND);
+            if (choice != IDOK) {
+                g_Log.Log(L"Bluetooth disconnect cancelled by user.");
+                return;
+            }
+
+            std::wstring macList;
+            for (size_t i = 0; i < needElevation.size(); ++i) {
+                if (i > 0) {
+                    macList.push_back(L',');
+                }
+                macList += needElevation[i].hex12;
+            }
+
+            if (RunProcessElevated(GetSelfExePath(), L"--disconnect " + macList)) {
+                g_Log.Log(L"Disconnected %zu Bluetooth controller(s) (elevated).", needElevation.size());
+                for (const auto& item : needElevation) {
+                    StopSessionByKey(item.session->Key());
+                }
+                return;
+            }
+
+            g_Log.Log(L"Elevated Bluetooth disconnect for %s failed or was declined.", macList.c_str());
+            MessageBoxW(
+                g_Hwnd,
+                L"Could not disconnect controller(s). Ensure Administrator approval was granted and try again.",
+                L"DS4Bridge - Disconnect",
+                MB_OK | MB_ICONWARNING);
+            return;
+        }
+
+        wchar_t errBuf[192];
+        swprintf_s(errBuf,
+            L"Could not disconnect %zu controller(s) over Bluetooth (Win32 error %lu).",
+            needElevation.size(), needElevation[0].directErr);
+        MessageBoxW(g_Hwnd, errBuf, L"DS4Bridge - Disconnect", MB_OK | MB_ICONWARNING);
+    }).detach();
+}
+
+void DisconnectSessionAsync(const std::shared_ptr<ControllerSession>& session) {
+    if (!session || !session->IsAlive()) {
+        return;
+    }
+    DisconnectSessionsAsync({ session });
+}
+
+void DisconnectAllControllersAsync() {
+    auto targets = GetActiveSessionsSnapshot();
+    if (targets.empty()) {
+        return;
+    }
+    DisconnectSessionsAsync(std::move(targets));
+}
+
 void PingSessionAsync(const std::shared_ptr<ControllerSession>& session) {
     if (!session || !session->IsAlive()) {
         return;
@@ -1649,9 +1866,21 @@ void ShowTrayMenu(HWND hwnd) {
     if (!sessions.empty()) {
         for (size_t i = 0; i < sessions.size() && (ID_TRAY_PING_ITEM_BASE + i) < ID_TRAY_PING_ITEM_MAX; ++i) {
             g_MenuSessionKeys.push_back(sessions[i]->Key());
-            std::wstring label = L"Ping " + sessions[i]->DisplayName(i + 1);
-            AppendMenuW(menu, MF_STRING | MF_ENABLED,
-                static_cast<UINT_PTR>(ID_TRAY_PING_ITEM_BASE + i), label.c_str());
+            HMENU sub = CreatePopupMenu();
+            if (sub) {
+                AppendMenuW(sub, MF_STRING | MF_ENABLED,
+                    static_cast<UINT_PTR>(ID_TRAY_PING_ITEM_BASE + i),
+                    L"Ping (Flash, Rumble && Chime)");
+                AppendMenuW(sub, MF_STRING | MF_ENABLED,
+                    static_cast<UINT_PTR>(ID_TRAY_DISCONNECT_ITEM_BASE + i),
+                    L"Disconnect Bluetooth (Power Off)");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub),
+                    sessions[i]->DisplayName(i + 1).c_str());
+            } else {
+                std::wstring label = L"Ping " + sessions[i]->DisplayName(i + 1);
+                AppendMenuW(menu, MF_STRING | MF_ENABLED,
+                    static_cast<UINT_PTR>(ID_TRAY_PING_ITEM_BASE + i), label.c_str());
+            }
         }
     } else {
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"  (No controllers connected)");
@@ -1664,6 +1893,8 @@ void ShowTrayMenu(HWND hwnd) {
     } else {
         AppendMenuW(menu, MF_STRING | (!sessions.empty() ? MF_ENABLED : MF_GRAYED),
             ID_TRAY_RELEASE_ALL, L"Release All Controllers");
+        AppendMenuW(menu, MF_STRING | (!sessions.empty() ? MF_ENABLED : MF_GRAYED),
+            ID_TRAY_DISCONNECT_ALL, L"Disconnect All Controllers");
         AppendMenuW(menu, MF_STRING, ID_TRAY_SCAN, L"Scan for New Controllers");
     }
 
@@ -1707,6 +1938,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        if (cmdId >= ID_TRAY_DISCONNECT_ITEM_BASE && cmdId < ID_TRAY_DISCONNECT_ITEM_MAX) {
+            size_t idx = static_cast<size_t>(cmdId - ID_TRAY_DISCONNECT_ITEM_BASE);
+            if (idx < g_MenuSessionKeys.size()) {
+                std::shared_ptr<ControllerSession> target;
+                {
+                    std::lock_guard<std::mutex> lock(g_SessionsMu);
+                    auto it = g_Sessions.find(g_MenuSessionKeys[idx]);
+                    if (it != g_Sessions.end()) {
+                        target = it->second;
+                    }
+                }
+                DisconnectSessionAsync(target);
+            }
+            return 0;
+        }
 
         switch (cmdId) {
         case ID_TRAY_PING_ALL:
@@ -1714,6 +1960,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_TRAY_RELEASE_ALL:
             ReleaseAllControllers();
+            break;
+        case ID_TRAY_DISCONNECT_ALL:
+            DisconnectAllControllersAsync();
             break;
         case ID_TRAY_RECONNECT:
         case ID_TRAY_SCAN:
@@ -1783,6 +2032,50 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     bool installDriversMode = (lpCmdLine && wcsstr(lpCmdLine, L"--install-drivers") != nullptr);
     bool registerHidHideMode = (lpCmdLine && wcsstr(lpCmdLine, L"--register-hidhide") != nullptr);
     bool waitMsiMode = (lpCmdLine && wcsstr(lpCmdLine, L"--wait-msi") != nullptr);
+
+    if (lpCmdLine) {
+        const wchar_t* discArg = wcsstr(lpCmdLine, L"--disconnect");
+        if (discArg) {
+            g_Log.Init(consoleMode);
+            const wchar_t* p = discArg + wcslen(L"--disconnect");
+            while (*p == L' ' || *p == L'\t' || *p == L'"') {
+                ++p;
+            }
+            std::wstring macArg;
+            while (*p && *p != L' ' && *p != L'\t' && *p != L'"') {
+                macArg.push_back(*p++);
+            }
+            bool allOk = true;
+            bool anyAttempted = false;
+            size_t startPos = 0;
+            while (startPos < macArg.size()) {
+                size_t comma = macArg.find(L',', startPos);
+                std::wstring token = (comma == std::wstring::npos)
+                    ? macArg.substr(startPos)
+                    : macArg.substr(startPos, comma - startPos);
+                startPos = (comma == std::wstring::npos) ? macArg.size() : (comma + 1);
+                if (token.empty()) {
+                    continue;
+                }
+                anyAttempted = true;
+                ULONGLONG btAddr = 0;
+                std::wstring hex12;
+                if (!TryParseBluetoothAddress(token, btAddr, hex12)) {
+                    g_Log.Log(L"--disconnect invalid MAC argument: %s", token.c_str());
+                    allOk = false;
+                    continue;
+                }
+                DWORD err = ERROR_SUCCESS;
+                if (DisconnectBluetoothDevice(btAddr, err)) {
+                    g_Log.Log(L"--disconnect succeeded for %s.", hex12.c_str());
+                } else {
+                    g_Log.Log(L"--disconnect failed for %s (err=%lu).", hex12.c_str(), err);
+                    allOk = false;
+                }
+            }
+            return (anyAttempted && allOk) ? 0 : 1;
+        }
+    }
 
     if (registerHidHideMode) {
         g_Log.Init(consoleMode);

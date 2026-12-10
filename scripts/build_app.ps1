@@ -65,7 +65,7 @@ $cmds = @(
     "cl /nologo /c /W4 /WX $optFlags /DUNICODE /D_UNICODE $extraIncludes /I`"$SrcDir`" /Fo`"$ObjDir\Ds4Protocol.obj`" `"$SrcDir\Ds4Protocol.c`"",
     "cl /nologo /c /W4 /WX $optFlags /DUNICODE /D_UNICODE $extraIncludes /I`"$SrcDir`" /Fo`"$ObjDir\SbcMini.obj`" `"$SrcDir\SbcMini.c`"",
     "cl /nologo /c /W4 /WX $optFlags /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $extraIncludes /I`"$vigemInc`" /I`"$SrcDir`" /Fo`"$ObjDir\main.obj`" `"$AppDir\main.cpp`"",
-    "link /nologo /SUBSYSTEM:WINDOWS /OUT:`"$outExe`" $extraLibs `"$ObjDir\app.res`" `"$ObjDir\ViGEmClient.obj`" `"$ObjDir\Crc32.obj`" `"$ObjDir\Ds4Protocol.obj`" `"$ObjDir\SbcMini.obj`" `"$ObjDir\main.obj`" hid.lib setupapi.lib user32.lib shell32.lib ole32.lib advapi32.lib urlmon.lib winmm.lib",
+    "link /nologo /SUBSYSTEM:WINDOWS /OUT:`"$outExe`" $extraLibs `"$ObjDir\app.res`" `"$ObjDir\ViGEmClient.obj`" `"$ObjDir\Crc32.obj`" `"$ObjDir\Ds4Protocol.obj`" `"$ObjDir\SbcMini.obj`" `"$ObjDir\main.obj`" hid.lib setupapi.lib user32.lib shell32.lib ole32.lib advapi32.lib urlmon.lib winmm.lib bthprops.lib",
     "cl /nologo /W4 /WX /MT $extraIncludes /Fo`"$ObjDir\\`" /Fe:`"$testExe`" `"$TestDir\test_protocol.c`" `"$SrcDir\Crc32.c`" `"$SrcDir\Ds4Protocol.c`" `"$SrcDir\SbcMini.c`"",
     "`"$testExe`""
 )
