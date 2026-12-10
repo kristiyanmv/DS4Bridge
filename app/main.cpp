@@ -37,6 +37,7 @@ extern "C" {
 #include "../src/Ds4Protocol.h"
 #include "../src/AudioDsp.h"
 #include "../src/SbcMini.h"
+#include "../src/InputDebugger.h"
 #include "../src/UsbipAudioServer.h"
 
 namespace {
@@ -53,6 +54,7 @@ constexpr UINT ID_TRAY_OPEN_LOG = 1008;
 constexpr UINT ID_TRAY_EXIT = 1009;
 constexpr UINT ID_TRAY_JITTER = 1010;
 constexpr UINT ID_TRAY_DISCONNECT_ALL = 1011;
+constexpr UINT ID_TRAY_DEBUGGER = 1012;
 constexpr UINT ID_TRAY_PING_ITEM_BASE = 2000;
 constexpr UINT ID_TRAY_PING_ITEM_MAX = 2064;
 constexpr UINT ID_TRAY_DISCONNECT_ITEM_BASE = 2100;
@@ -69,6 +71,8 @@ constexpr UINT ID_TRAY_AUDIO_EQ_RAW_BASE = 2600;
 constexpr UINT ID_TRAY_AUDIO_EQ_RAW_MAX = 2664;
 constexpr UINT ID_TRAY_AUDIO_EQ_HIGH_BASE = 2700;
 constexpr UINT ID_TRAY_AUDIO_EQ_HIGH_MAX = 2764;
+constexpr UINT ID_TRAY_INSPECT_ITEM_BASE = 2800;
+constexpr UINT ID_TRAY_INSPECT_ITEM_MAX = 2864;
 
 enum class AudioRouteMode : int {
     Auto = 0,
@@ -1091,6 +1095,23 @@ public:
     AudioEqMode GetAudioEqMode() const { return static_cast<AudioEqMode>(audioEqMode_.load()); }
     void SetAudioEqMode(AudioEqMode eq) { audioEqMode_.store(static_cast<int>(eq)); }
 
+    Ds4DebugSnapshot GetDebugSnapshot() {
+        Ds4DebugSnapshot snap{};
+        {
+            std::lock_guard<std::mutex> lock(stateMu_);
+            memcpy(snap.usbReport, lastUsbIn_, sizeof(snap.usbReport));
+            memcpy(snap.lastOutput, lastUsbOut_, sizeof(snap.lastOutput));
+            snap.packetCount = packetCount_;
+            snap.valid = hasUsbIn_;
+        }
+        snap.batteryPct = batteryPct_.load();
+        snap.charging = charging_.load();
+        snap.jackPlugged = jackPlugged_.load();
+        snap.jitterHundredthsMs = jitterHundredthsMs_.load();
+        snap.audioArmed = audioArmed_.load();
+        return snap;
+    }
+
     bool Start() {
         hHid_ = CreateFileW(
             info_.path.c_str(),
@@ -1566,6 +1587,13 @@ private:
                     }
                 }
 
+                {
+                    std::lock_guard<std::mutex> lock(stateMu_);
+                    memcpy(lastUsbIn_, usbReport, sizeof(lastUsbIn_));
+                    ++packetCount_;
+                    hasUsbIn_ = true;
+                }
+
                 DS4_REPORT_EX reportEx{};
                 memcpy(reportEx.ReportBuffer, usbReport + 1, sizeof(reportEx.ReportBuffer));
                 vigem_target_ds4_update_ex(vigem_, target_, reportEx);
@@ -2005,7 +2033,10 @@ private:
     std::atomic<int> usbipPort_{ -1 };
     std::mutex writeMu_;
     std::mutex stateMu_;
+    uint8_t lastUsbIn_[DS4_USB_INPUT_REPORT_SIZE]{};
     uint8_t lastUsbOut_[DS4_USB_OUTPUT_REPORT_SIZE]{};
+    uint64_t packetCount_ = 0;
+    bool hasUsbIn_ = false;
 
     std::shared_ptr<VirtualAudioEndpoint> audioEp_;
     std::thread inputThread_;
@@ -2529,6 +2560,10 @@ void ShowTrayMenu(HWND hwnd) {
                 }
 
                 AppendMenuW(sub, MF_STRING | MF_ENABLED,
+                    static_cast<UINT_PTR>(ID_TRAY_INSPECT_ITEM_BASE + i),
+                    L"Inspect Inputs...");
+                AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(sub, MF_STRING | MF_ENABLED,
                     static_cast<UINT_PTR>(ID_TRAY_DISCONNECT_ITEM_BASE + i),
                     L"Disconnect Bluetooth (Power Off)");
                 AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub),
@@ -2556,6 +2591,7 @@ void ShowTrayMenu(HWND hwnd) {
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_TRAY_DEBUGGER, L"Input Debugger...");
     AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED),
         ID_TRAY_AUTOSTART, L"Start with Windows");
     AppendMenuW(menu, MF_STRING, ID_TRAY_DRIVERS,
@@ -2625,8 +2661,65 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             target->SetAudioEqMode(AudioEqMode::IncreasedHighs);
             return 0;
         }
+        if (auto target = findMenuSession(ID_TRAY_INSPECT_ITEM_BASE, ID_TRAY_INSPECT_ITEM_MAX)) {
+            OpenInputDebuggerWindow(
+                GetModuleHandleW(nullptr),
+                hwnd,
+                target->Key(),
+                []() {
+                    auto list = GetActiveSessionsSnapshot();
+                    std::vector<Ds4DebugSessionEntry> out;
+                    out.reserve(list.size());
+                    for (size_t idx = 0; idx < list.size(); ++idx) {
+                        Ds4DebugSessionEntry e;
+                        e.key = list[idx]->Key();
+                        e.displayName = list[idx]->DisplayName(idx + 1);
+                        e.snapshot = list[idx]->GetDebugSnapshot();
+                        out.push_back(std::move(e));
+                    }
+                    return out;
+                },
+                [](const std::wstring& key) {
+                    auto list = GetActiveSessionsSnapshot();
+                    for (const auto& s : list) {
+                        if (s->Key() == key) {
+                            PingSessionAsync(s);
+                            break;
+                        }
+                    }
+                });
+            return 0;
+        }
 
         switch (cmdId) {
+        case ID_TRAY_DEBUGGER:
+            OpenInputDebuggerWindow(
+                GetModuleHandleW(nullptr),
+                hwnd,
+                L"",
+                []() {
+                    auto list = GetActiveSessionsSnapshot();
+                    std::vector<Ds4DebugSessionEntry> out;
+                    out.reserve(list.size());
+                    for (size_t idx = 0; idx < list.size(); ++idx) {
+                        Ds4DebugSessionEntry e;
+                        e.key = list[idx]->Key();
+                        e.displayName = list[idx]->DisplayName(idx + 1);
+                        e.snapshot = list[idx]->GetDebugSnapshot();
+                        out.push_back(std::move(e));
+                    }
+                    return out;
+                },
+                [](const std::wstring& key) {
+                    auto list = GetActiveSessionsSnapshot();
+                    for (const auto& s : list) {
+                        if (s->Key() == key) {
+                            PingSessionAsync(s);
+                            break;
+                        }
+                    }
+                });
+            break;
         case ID_TRAY_PING_ALL:
             PingAllControllersAsync();
             break;
@@ -2657,6 +2750,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
         case ID_TRAY_EXIT:
+            CloseInputDebuggerWindow();
             g_Quit.store(true);
             g_DeviceChangeSignal.store(true);
             PostQuitMessage(0);
@@ -2674,6 +2768,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return TRUE;
 
     case WM_DESTROY:
+        CloseInputDebuggerWindow();
         Shell_NotifyIconW(NIM_DELETE, &g_Nid);
         g_Quit.store(true);
         g_DeviceChangeSignal.store(true);
