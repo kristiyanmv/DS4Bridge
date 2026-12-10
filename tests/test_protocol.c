@@ -1,0 +1,168 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../src/Crc32.h"
+#include "../src/Ds4Descriptors.h"
+#include "../src/Ds4Protocol.h"
+
+static void WriteLE32(uint8_t* dst, uint32_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t ReadLE32(const uint8_t* src)
+{
+    return (uint32_t)src[0] |
+           ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) |
+           ((uint32_t)src[3] << 24);
+}
+
+static void TestDescriptorSize(void)
+{
+    assert(sizeof(g_Ds4UsbHidReportDescriptor) == 467);
+}
+
+static void TestCrc32Seeds(void)
+{
+    // Verify DS4Windows HamSeed constant (~CRC32(0xFFFFFFFF, {0xA1})) == 2351727372 (0x8C2C200C)
+    uint32_t withEmpty = Ds4Crc32WithPrefix(DS4_BT_CRC_SEED_INPUT, NULL, 0);
+    assert((~withEmpty) == 2351727372u);
+}
+
+static void TestBtInput0x11Translation(void)
+{
+    uint8_t bt[DS4_BT_INPUT_REPORT_SIZE];
+    uint8_t usb[DS4_USB_INPUT_REPORT_SIZE];
+    uint32_t crc;
+
+    memset(bt, 0, sizeof(bt));
+    bt[0] = 0x11;
+    bt[1] = 0xC0;
+    bt[2] = 0x00;
+    bt[3] = 0x12; // LX
+    bt[4] = 0x34; // LY
+    bt[5] = 0x56; // RX
+    bt[6] = 0x78; // RY
+    bt[7] = 0x28; // Cross + neutral hat
+    bt[10] = 0xAA; // L2
+    bt[11] = 0xBB; // R2
+    bt[38] = 0x01; // Touchpad byte
+
+    crc = Ds4Crc32WithPrefix(DS4_BT_CRC_SEED_INPUT, bt, DS4_BT_INPUT_REPORT_SIZE - 4);
+    WriteLE32(bt + DS4_BT_INPUT_REPORT_SIZE - 4, crc);
+
+    assert(Ds4ValidateBtInput0x11Crc(bt, sizeof(bt)) == true);
+    assert(Ds4TranslateBtInputToUsb(bt, sizeof(bt), usb, sizeof(usb), true) == true);
+
+    assert(usb[0] == 0x01);
+    assert(usb[1] == 0x12);
+    assert(usb[2] == 0x34);
+    assert(usb[3] == 0x56);
+    assert(usb[4] == 0x78);
+    assert(usb[5] == 0x28);
+    assert(usb[8] == 0xAA);
+    assert(usb[9] == 0xBB);
+    assert(usb[36] == 0x01);
+
+    // Corrupt a byte -> CRC check must reject
+    bt[3] ^= 0xFF;
+    assert(Ds4ValidateBtInput0x11Crc(bt, sizeof(bt)) == false);
+    assert(Ds4TranslateBtInputToUsb(bt, sizeof(bt), usb, sizeof(usb), true) == false);
+}
+
+static void TestBtBasic0x01Fallback(void)
+{
+    uint8_t bt[10] = { 0x01, 0x40, 0x41, 0x42, 0x43, 0x18, 0x00, 0x00, 0xCC, 0xDD };
+    uint8_t usb[DS4_USB_INPUT_REPORT_SIZE];
+
+    assert(Ds4TranslateBtInputToUsb(bt, sizeof(bt), usb, sizeof(usb), true) == true);
+    assert(usb[0] == 0x01);
+    assert(usb[1] == 0x40);
+    assert(usb[4] == 0x43);
+    assert(usb[5] == 0x18);
+    assert(usb[8] == 0xCC);
+    assert(usb[9] == 0xDD);
+}
+
+static void TestBtCalib0x05ToUsb0x02(void)
+{
+    uint8_t btCalib[DS4_BT_CALIB_REPORT_SIZE];
+    uint8_t usbCalib[DS4_USB_CALIB_REPORT_SIZE];
+    uint32_t crc;
+
+    memset(btCalib, 0, sizeof(btCalib));
+    btCalib[0] = 0x05;
+    // pitch+, yaw+, roll+, pitch-, yaw-, roll-
+    btCalib[7] = 0x11;  btCalib[8] = 0x12;   // pitch+
+    btCalib[9] = 0x21;  btCalib[10] = 0x22;  // yaw+
+    btCalib[11] = 0x31; btCalib[12] = 0x32;  // roll+
+    btCalib[13] = 0x41; btCalib[14] = 0x42;  // pitch-
+    btCalib[15] = 0x51; btCalib[16] = 0x52;  // yaw-
+    btCalib[17] = 0x61; btCalib[18] = 0x62;  // roll-
+
+    crc = Ds4Crc32WithPrefix(DS4_BT_CRC_SEED_FEATURE, btCalib, DS4_BT_CALIB_REPORT_SIZE - 4);
+    WriteLE32(btCalib + DS4_BT_CALIB_REPORT_SIZE - 4, crc);
+
+    assert(Ds4TranslateBtCalib0x05ToUsb0x02(btCalib, sizeof(btCalib), usbCalib, sizeof(usbCalib), true) == true);
+    assert(usbCalib[0] == 0x02);
+    // USB order: pitch+, pitch-, yaw+, yaw-, roll+, roll-
+    assert(usbCalib[7] == 0x11 && usbCalib[8] == 0x12);
+    assert(usbCalib[9] == 0x41 && usbCalib[10] == 0x42);
+    assert(usbCalib[11] == 0x21 && usbCalib[12] == 0x22);
+    assert(usbCalib[13] == 0x51 && usbCalib[14] == 0x52);
+    assert(usbCalib[15] == 0x31 && usbCalib[16] == 0x32);
+    assert(usbCalib[17] == 0x61 && usbCalib[18] == 0x62);
+}
+
+static void TestUsbOutput0x05ToBt0x11(void)
+{
+    uint8_t usbOut[DS4_USB_OUTPUT_REPORT_SIZE];
+    uint8_t btOut[DS4_BT_OUTPUT_REPORT_SIZE];
+    uint32_t expectedCrc;
+
+    memset(usbOut, 0, sizeof(usbOut));
+    usbOut[0] = 0x05;
+    usbOut[1] = 0x07;
+    usbOut[2] = 0x04;
+    usbOut[4] = 0x80; // right rumble
+    usbOut[5] = 0xFF; // left rumble
+    usbOut[6] = 0x10; // R
+    usbOut[7] = 0x20; // G
+    usbOut[8] = 0x30; // B
+    usbOut[9] = 0x05; // flash on
+    usbOut[10] = 0x0A; // flash off
+
+    assert(Ds4TranslateUsbOutput0x05ToBt0x11(usbOut, sizeof(usbOut), btOut, sizeof(btOut), 0x04) == true);
+    assert(btOut[0] == 0x11);
+    assert(btOut[1] == 0xC4);
+    assert(btOut[3] == 0x07);
+    assert(btOut[4] == 0x04);
+    assert(btOut[6] == 0x80);
+    assert(btOut[7] == 0xFF);
+    assert(btOut[8] == 0x10);
+    assert(btOut[9] == 0x20);
+    assert(btOut[10] == 0x30);
+    assert(btOut[11] == 0x05);
+    assert(btOut[12] == 0x0A);
+
+    expectedCrc = Ds4Crc32WithPrefix(DS4_BT_CRC_SEED_OUTPUT, btOut, DS4_BT_OUTPUT_REPORT_SIZE - 4);
+    assert(ReadLE32(btOut + DS4_BT_OUTPUT_REPORT_SIZE - 4) == expectedCrc);
+}
+
+int main(void)
+{
+    TestDescriptorSize();
+    TestCrc32Seeds();
+    TestBtInput0x11Translation();
+    TestBtBasic0x01Fallback();
+    TestBtCalib0x05ToUsb0x02();
+    TestUsbOutput0x05ToBt0x11();
+
+    printf("All DS4 protocol unit tests passed!\n");
+    return 0;
+}

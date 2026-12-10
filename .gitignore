@@ -1,0 +1,31 @@
+# Build artifacts & downloaded toolchain caches
+x64/
+*/x64/
+*/obj/
+dist/
+tools/
+installer/redist/
+*.exe
+*.msi
+*.wixobj
+*.wixpdb
+*.sys
+*.cat
+*.pdb
+*.lib
+*.exp
+*.obj
+*.cer
+*.tlog/
+*.lastbuildstate
+*.log
+
+# Visual Studio / NuGet restore cache
+.vs/
+*.user
+*.suo
+project.assets.json
+*.nuget.cache
+*.nuget.dgspec.json
+*.nuget.g.props
+*.nuget.g.targets
