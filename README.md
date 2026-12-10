@@ -27,7 +27,7 @@ No `.NET` runtime, no macro bloat, and no profile configuration required — wor
 - **System Tray Controls** (right-click or double-left-click tray icon):
   - **Live Status & Battery %** in tooltip and menu (`#1: DS4 v2 (<serial>) - 87%`)
   - **BT Jitter (System Info):** Live per-controller Bluetooth packet arrival jitter (`ms`)
-  - **Per-Controller & Global Ping:** Sends 5 bright white flashes, rumble pulses, and a built-in speaker chime to identify which physical controller is which
+  - **Per-Controller Submenus (Ping & Disconnect):** Each controller opens a submenu with **Ping (Flash, Rumble & Chime)** and **Disconnect Bluetooth (Power Off)**, plus **Ping All Controllers** and **Disconnect All Controllers** (uses `IOCTL_BTH_DISCONNECT_DEVICE` directly, falling back to an explained UAC prompt only if the Bluetooth driver restricts it)
   - **Release All Controllers / Reconnect & Scan Controllers:** Cleanly unplugs virtual controllers and closes raw HID handles on demand
   - **Start with Windows:** Toggle autostart directly from the tray right-click menu
   - **Check / Install Required Drivers:** Built-in detection and installation for `ViGEmBus` and `HidHide`
