@@ -35,7 +35,9 @@ extern "C" {
 #include "../src/Crc32.h"
 #include "../src/Ds4Descriptors.h"
 #include "../src/Ds4Protocol.h"
+#include "../src/AudioDsp.h"
 #include "../src/SbcMini.h"
+#include "../src/UsbipAudioServer.h"
 
 namespace {
 
@@ -55,6 +57,33 @@ constexpr UINT ID_TRAY_PING_ITEM_BASE = 2000;
 constexpr UINT ID_TRAY_PING_ITEM_MAX = 2064;
 constexpr UINT ID_TRAY_DISCONNECT_ITEM_BASE = 2100;
 constexpr UINT ID_TRAY_DISCONNECT_ITEM_MAX = 2164;
+constexpr UINT ID_TRAY_AUDIO_AUTO_BASE = 2200;
+constexpr UINT ID_TRAY_AUDIO_AUTO_MAX = 2264;
+constexpr UINT ID_TRAY_AUDIO_SPEAKER_BASE = 2300;
+constexpr UINT ID_TRAY_AUDIO_SPEAKER_MAX = 2364;
+constexpr UINT ID_TRAY_AUDIO_HEADSET_BASE = 2400;
+constexpr UINT ID_TRAY_AUDIO_HEADSET_MAX = 2464;
+constexpr UINT ID_TRAY_AUDIO_OFF_BASE = 2500;
+constexpr UINT ID_TRAY_AUDIO_OFF_MAX = 2564;
+constexpr UINT ID_TRAY_AUDIO_EQ_RAW_BASE = 2600;
+constexpr UINT ID_TRAY_AUDIO_EQ_RAW_MAX = 2664;
+constexpr UINT ID_TRAY_AUDIO_EQ_HIGH_BASE = 2700;
+constexpr UINT ID_TRAY_AUDIO_EQ_HIGH_MAX = 2764;
+
+enum class AudioRouteMode : int {
+    Auto = 0,
+    Speaker = 1,
+    Headset = 2,
+    Off = 3
+};
+
+enum class AudioEqMode : int {
+    Raw = 0,
+    IncreasedHighs = 1
+};
+
+UsbipAudioServer g_AudioServer;
+std::atomic<bool> g_UsbipAttachElevDeclined{ false };
 
 constexpr wchar_t kWindowClassName[] = L"DS4BridgeHiddenWindow";
 constexpr wchar_t kMutexName[] = L"Local\\DS4BridgeApp_Singleton";
@@ -548,6 +577,119 @@ bool IsHidHideInstalled() {
     return IsDriverServiceInstalled(L"HidHide");
 }
 
+bool IsUsbipInstalled() {
+    return IsDriverServiceInstalled(L"usbip2_ude");
+}
+
+std::wstring FindUsbipCliPath() {
+    const wchar_t* candidates[] = {
+        L"C:\\Program Files\\USBip\\usbip.exe",
+        L"C:\\Program Files (x86)\\USBip\\usbip.exe",
+    };
+    for (const wchar_t* c : candidates) {
+        if (GetFileAttributesW(c) != INVALID_FILE_ATTRIBUTES) {
+            return c;
+        }
+    }
+    return L"";
+}
+
+std::string WideToUtf8(const std::wstring& s) {
+    if (s.empty()) {
+        return "";
+    }
+    int len = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return "";
+    }
+    std::string out(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &out[0], len, nullptr, nullptr);
+    return out;
+}
+
+int ParseUsbipPortForBus(const std::wstring& usbipCli, const std::string& busId, uint16_t portNum) {
+    std::string out;
+    DWORD ec = 1;
+    if (!RunProcessCapture(usbipCli, L"port", out, ec) || ec != 0) {
+        return -1;
+    }
+    std::string needle = ":" + std::to_string(portNum) + "/" + busId;
+    size_t matchPos = out.find(needle);
+    if (matchPos == std::string::npos) {
+        matchPos = out.find("/" + busId);
+    }
+    if (matchPos == std::string::npos) {
+        return -1;
+    }
+    size_t portPos = out.rfind("Port ", matchPos);
+    if (portPos == std::string::npos) {
+        return -1;
+    }
+    int parsed = -1;
+    if (sscanf_s(out.c_str() + portPos + 5, "%d", &parsed) == 1 && parsed > 0) {
+        return parsed;
+    }
+    return -1;
+}
+
+bool AttachUsbipAudioEndpoint(const std::string& busId, uint16_t tcpPort, int& outUsbipPort) {
+    outUsbipPort = -1;
+    std::wstring cli = FindUsbipCliPath();
+    if (cli.empty() || tcpPort == 0) {
+        return false;
+    }
+
+    std::wstring busW(busId.begin(), busId.end());
+    std::wstring args = L"--tcp-port " + std::to_wstring(tcpPort) +
+        L" attach -r 127.0.0.1 -b " + busW + L" -t";
+
+    std::string out;
+    DWORD ec = 1;
+    if (RunProcessCapture(cli, args, out, ec) && ec == 0) {
+        int parsed = -1;
+        if (sscanf_s(out.c_str(), "%d", &parsed) == 1 && parsed > 0) {
+            outUsbipPort = parsed;
+        } else {
+            outUsbipPort = ParseUsbipPortForBus(cli, busId, tcpPort);
+        }
+        return true;
+    }
+
+    if (!IsProcessElevated() && !g_UsbipAttachElevDeclined.load()) {
+        int choice = MessageBoxW(
+            g_Hwnd,
+            L"DS4Bridge needs Administrator permission to attach the virtual DualShock 4 USB Audio device "
+            L"(USB/IP driver).\n\nClick OK to approve the UAC prompt so Windows Sound settings displays this controller.",
+            L"DS4Bridge - Attach Virtual Controller Audio",
+            MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        if (choice == IDOK && RunProcessElevated(cli, args)) {
+            Sleep(250);
+            outUsbipPort = ParseUsbipPortForBus(cli, busId, tcpPort);
+            return true;
+        }
+        g_UsbipAttachElevDeclined.store(true);
+    }
+    return false;
+}
+
+void DetachUsbipAudioPort(int usbipPort) {
+    if (usbipPort <= 0) {
+        return;
+    }
+    std::wstring cli = FindUsbipCliPath();
+    if (cli.empty()) {
+        return;
+    }
+    std::wstring args = L"detach -p " + std::to_wstring(usbipPort);
+    std::string out;
+    DWORD ec = 1;
+    if (!RunProcessCapture(cli, args, out, ec) || ec != 0) {
+        if (!IsProcessElevated()) {
+            RunProcessElevated(cli, args);
+        }
+    }
+}
+
 void WaitForWindowsInstallerIdle() {
     for (int i = 0; i < 60; ++i) {
         HANDLE hMsiMutex = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\_MSIExecute");
@@ -563,6 +705,7 @@ bool InstallSingleDriverPackage(
     const std::wstring& friendlyName,
     const std::wstring& localExePath,
     const std::wstring& downloadUrl,
+    const std::wstring& silentArgs,
     const std::wstring& wingetId)
 {
     std::wstring installerPath;
@@ -591,7 +734,7 @@ bool InstallSingleDriverPackage(
         for (int attempt = 0; attempt < 5; ++attempt) {
             std::string out;
             DWORD ec = 1;
-            if (RunProcessCapture(installerPath, L"/exenoui /qn /norestart", out, ec)) {
+            if (RunProcessCapture(installerPath, silentArgs, out, ec)) {
                 if (ec == 0 || ec == 3010) {
                     if (deleteTemp) {
                         DeleteFileW(installerPath.c_str());
@@ -611,20 +754,44 @@ bool InstallSingleDriverPackage(
         }
     }
 
-    // Fallback to winget if direct EXE install wasn't available.
-    std::string out;
-    DWORD ec = 1;
-    wchar_t localAppData[MAX_PATH]{};
-    ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe", localAppData, _countof(localAppData));
-    std::wstring wingetExe = (GetFileAttributesW(localAppData) != INVALID_FILE_ATTRIBUTES) ? localAppData : L"winget.exe";
-    std::wstring args = L"install --id " + wingetId + L" -e --silent --accept-source-agreements --accept-package-agreements";
-    if (RunProcessCapture(wingetExe, args, out, ec) && (ec == 0 || ec == 3010)) {
-        g_Log.Log(L"Installed %s via winget.", friendlyName.c_str());
-        return true;
+    if (!wingetId.empty()) {
+        std::string out;
+        DWORD ec = 1;
+        wchar_t localAppData[MAX_PATH]{};
+        ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe", localAppData, _countof(localAppData));
+        std::wstring wingetExe = (GetFileAttributesW(localAppData) != INVALID_FILE_ATTRIBUTES) ? localAppData : L"winget.exe";
+        std::wstring args = L"install --id " + wingetId + L" -e --silent --accept-source-agreements --accept-package-agreements";
+        if (RunProcessCapture(wingetExe, args, out, ec) && (ec == 0 || ec == 3010)) {
+            g_Log.Log(L"Installed %s via winget.", friendlyName.c_str());
+            return true;
+        }
     }
 
     g_Log.Log(L"Failed to install %s automatically.", friendlyName.c_str());
     return false;
+}
+
+static void CleanupRedistInstallers(const std::wstring& redistDir) {
+    static const wchar_t* kFiles[] = {
+        L"ViGEmBus_1.22.0_x64_x86_arm64.exe",
+        L"HidHide_1.5.230_x64.exe",
+        L"USBip-0.9.8.1-x64.exe"
+    };
+    bool removedAny = false;
+    for (const wchar_t* name : kFiles) {
+        std::wstring p = redistDir + L"\\" + name;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (DeleteFileW(p.c_str())) {
+                removedAny = true;
+            }
+        }
+    }
+    if (RemoveDirectoryW(redistDir.c_str())) {
+        removedAny = true;
+    }
+    if (removedAny) {
+        g_Log.Log(L"Cleaned up temporary driver installers from %s.", redistDir.c_str());
+    }
 }
 
 bool EnsureHidHideCloaked(const std::vector<BtHidDeviceInfo>& devices, bool forceRetry = false);
@@ -636,14 +803,19 @@ bool EnsureRequiredDriversInteractive(bool waitMsi, bool interactiveDialogs) {
 
     bool hasVigem = IsViGEmBusInstalled();
     bool hasHidHide = IsHidHideInstalled();
+    bool hasUsbip = IsUsbipInstalled();
 
-    if (hasVigem && hasHidHide) {
+    if (hasVigem && hasHidHide && hasUsbip) {
+        if (waitMsi && IsProcessElevated()) {
+            CleanupRedistInstallers(GetSelfDir() + L"\\redist");
+        }
         if (interactiveDialogs) {
             MessageBoxW(
                 g_Hwnd,
                 L"All required drivers are already installed:\n\n"
                 L"  - ViGEmBus: Installed\n"
-                L"  - HidHide: Installed",
+                L"  - HidHide: Installed\n"
+                L"  - USB/IP Audio Driver (usbip2): Installed",
                 L"DS4Bridge - Driver Check",
                 MB_OK | MB_ICONINFORMATION);
         }
@@ -653,7 +825,8 @@ bool EnsureRequiredDriversInteractive(bool waitMsi, bool interactiveDialogs) {
     if (interactiveDialogs) {
         std::wstring msg = L"Required driver status:\n\n";
         msg += hasVigem ? L"  - ViGEmBus: Installed\n" : L"  - ViGEmBus: MISSING (required for virtual DualShock 4)\n";
-        msg += hasHidHide ? L"  - HidHide: Installed\n\n" : L"  - HidHide: MISSING (prevents double-input in games)\n\n";
+        msg += hasHidHide ? L"  - HidHide: Installed\n" : L"  - HidHide: MISSING (prevents double-input in games)\n";
+        msg += hasUsbip ? L"  - USB/IP Audio (usbip2): Installed\n\n" : L"  - USB/IP Audio (usbip2): MISSING (enables Windows Sound output device)\n\n";
         msg += L"Install the missing driver(s) now? (Administrator approval required)";
 
         if (MessageBoxW(g_Hwnd, msg.c_str(), L"DS4Bridge - Install Drivers", MB_YESNO | MB_ICONQUESTION) != IDYES) {
@@ -678,6 +851,7 @@ bool EnsureRequiredDriversInteractive(bool waitMsi, bool interactiveDialogs) {
             L"ViGEmBus",
             redistDir + L"\\ViGEmBus_1.22.0_x64_x86_arm64.exe",
             L"https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe",
+            L"/exenoui /qn /norestart",
             L"ViGEm.ViGEmBus");
     }
     if (!hasHidHide) {
@@ -685,7 +859,20 @@ bool EnsureRequiredDriversInteractive(bool waitMsi, bool interactiveDialogs) {
             L"HidHide",
             redistDir + L"\\HidHide_1.5.230_x64.exe",
             L"https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe",
+            L"/exenoui /qn /norestart",
             L"Nefarius.HidHide");
+    }
+    if (!hasUsbip) {
+        ok &= InstallSingleDriverPackage(
+            L"USBip-win2",
+            redistDir + L"\\USBip-0.9.8.1-x64.exe",
+            L"https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe",
+            L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
+            L"");
+    }
+
+    if (IsViGEmBusInstalled() && IsHidHideInstalled() && IsUsbipInstalled()) {
+        CleanupRedistInstallers(redistDir);
     }
 
     if (IsHidHideInstalled()) {
@@ -698,9 +885,11 @@ bool EnsureRequiredDriversInteractive(bool waitMsi, bool interactiveDialogs) {
     if (interactiveDialogs) {
         bool nowVigem = IsViGEmBusInstalled();
         bool nowHidHide = IsHidHideInstalled();
+        bool nowUsbip = IsUsbipInstalled();
         std::wstring summary = L"Driver installation finished:\n\n";
         summary += nowVigem ? L"  - ViGEmBus: Installed\n" : L"  - ViGEmBus: Failed\n";
         summary += nowHidHide ? L"  - HidHide: Installed\n" : L"  - HidHide: Failed\n";
+        summary += nowUsbip ? L"  - USB/IP Audio (usbip2): Installed\n" : L"  - USB/IP Audio (usbip2): Failed\n";
         if (!hasHidHide && nowHidHide) {
             summary += L"\nNote: If games still detect the raw controller, reboot once so HidHide activates cleanly.";
         }
@@ -896,6 +1085,11 @@ public:
     int BatteryPercent() const { return batteryPct_.load(); }
     bool IsCharging() const { return charging_.load(); }
     int JitterHundredthsMs() const { return jitterHundredthsMs_.load(); }
+    bool IsJackPlugged() const { return jackPlugged_.load(); }
+    AudioRouteMode GetAudioRouteMode() const { return static_cast<AudioRouteMode>(audioRouteMode_.load()); }
+    void SetAudioRouteMode(AudioRouteMode mode) { audioRouteMode_.store(static_cast<int>(mode)); }
+    AudioEqMode GetAudioEqMode() const { return static_cast<AudioEqMode>(audioEqMode_.load()); }
+    void SetAudioEqMode(AudioEqMode eq) { audioEqMode_.store(static_cast<int>(eq)); }
 
     bool Start() {
         hHid_ = CreateFileW(
@@ -941,6 +1135,18 @@ public:
         inputThread_ = std::thread(&ControllerSession::InputLoop, this);
         outputThread_ = std::thread(&ControllerSession::OutputLoop, this);
 
+        if (IsUsbipInstalled()) {
+            if (!g_AudioServer.IsRunning()) {
+                g_AudioServer.Start();
+            }
+            if (g_AudioServer.IsRunning()) {
+                std::string prod = "DS4Bridge DS4 (" + WideToUtf8(info_.serialLabel) + ")";
+                std::string ser = "DS4B-" + WideToUtf8(info_.serialLabel);
+                audioEp_ = g_AudioServer.AddEndpoint(prod, ser);
+                audioThread_ = std::thread(&ControllerSession::AudioStreamLoop, this);
+            }
+        }
+
         g_Log.Log(L"Attached virtual DS4 (VID=0x%04X PID=0x%04X ID=%s) for %s",
             info_.vendorId, info_.productId, info_.serialLabel.c_str(), info_.path.c_str());
         return true;
@@ -963,6 +1169,18 @@ public:
         }
         if (outputThread_.joinable()) {
             outputThread_.join();
+        }
+        if (audioThread_.joinable()) {
+            audioThread_.join();
+        }
+
+        int portToDetach = usbipPort_.exchange(-1);
+        if (audioEp_) {
+            g_AudioServer.RemoveEndpoint(audioEp_);
+            audioEp_.reset();
+        }
+        if (portToDetach > 0) {
+            DetachUsbipAudioPort(portToDetach);
         }
 
         if (target_) {
@@ -1333,6 +1551,7 @@ private:
                 if (readBuf[0] == DS4_BT_INPUT_REPORT_ID || bytesRead >= DS4_USB_INPUT_REPORT_SIZE) {
                     uint8_t powerByte = usbReport[30];
                     bool isCharging = (powerByte & 0x10) != 0;
+                    bool isJack = (powerByte & 0x20) != 0;
                     int maxVal = isCharging ? 11 : 8;
                     int pct = ((powerByte & 0x0F) * 100) / maxVal;
                     if (pct > 100) {
@@ -1340,6 +1559,11 @@ private:
                     }
                     batteryPct_.store(pct);
                     charging_.store(isCharging);
+                    bool prevJack = jackPlugged_.exchange(isJack);
+                    if (prevJack != isJack) {
+                        g_Log.Log(L"Controller %s 3.5mm jack %s.",
+                            info_.serialLabel.c_str(), isJack ? L"plugged in" : L"unplugged");
+                    }
                 }
 
                 DS4_REPORT_EX reportEx{};
@@ -1383,6 +1607,21 @@ private:
                 continue;
             }
 
+            if (audioArmed_.load()) {
+                uint8_t btAudioCtrl[DS4_BT_OUTPUT_REPORT_SIZE]{};
+                if (Ds4BuildBtAudioControl0x11(
+                        btAudioCtrl, sizeof(btAudioCtrl),
+                        outBuf.Buffer[4], outBuf.Buffer[5],
+                        outBuf.Buffer[6], outBuf.Buffer[7], outBuf.Buffer[8],
+                        0x00, 0x00, DS4_TRUE, DS4_FALSE, 0x04)) {
+                    std::lock_guard<std::mutex> lock(writeMu_);
+                    if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
+                        WriteBtOutput(hHid_, info_.outputReportLen, btAudioCtrl);
+                    }
+                }
+                continue;
+            }
+
             if (Ds4TranslateUsbOutput0x05ToBt0x11(
                     outBuf.Buffer, sizeof(outBuf.Buffer), btOut, sizeof(btOut), 0x04)) {
                 std::lock_guard<std::mutex> lock(writeMu_);
@@ -1393,6 +1632,361 @@ private:
         }
     }
 
+    void AudioStreamLoop() {
+        auto ep = audioEp_;
+        if (!ep) {
+            return;
+        }
+
+        int portNum = -1;
+        if (AttachUsbipAudioEndpoint(ep->BusId(), g_AudioServer.Port(), portNum)) {
+            usbipPort_.store(portNum);
+            g_Log.Log(L"Attached virtual USB audio device (%S, usbip port %d) for %s.",
+                ep->BusId().c_str(), portNum, info_.serialLabel.c_str());
+        } else {
+            g_Log.Log(L"Failed to attach virtual USB audio device for %s.", info_.serialLabel.c_str());
+            return;
+        }
+
+        constexpr size_t kChunkInSamples = AUDIO_DSP_IN_CHUNK_SAMPLES;   // 768 samples (16 ms @ 48 kHz)
+        constexpr size_t kChunkSamples = DS4_BT_AUDIO_FRAMES_PER_REPORT * SBC_MINI_SAMPLES_PER_FRAME; // 512 samples (16 ms @ 32 kHz)
+        auto dsp = std::make_unique<AudioDspState>();
+        AudioDspInit(dsp.get());
+        auto sbcEnc = std::make_unique<SbcMiniEncoder>();
+        SbcMiniInit(sbcEnc.get());
+
+        int16_t inL48[kChunkInSamples]{};
+        int16_t inR48[kChunkInSamples]{};
+        int16_t left[kChunkSamples]{};
+        int16_t right[kChunkSamples]{};
+        int16_t mono[SBC_MINI_SAMPLES_PER_FRAME]{};
+        uint8_t sbcFrames[DS4_BT_AUDIO_FRAMES_PER_REPORT * DS4_BT_AUDIO_SBC_FRAME_SIZE]{};
+
+        const size_t reportBytes = (info_.outputReportLen > DS4_BT_AUDIO_STREAM_REPORT_SIZE)
+            ? info_.outputReportLen
+            : DS4_BT_AUDIO_STREAM_REPORT_SIZE;
+        std::vector<uint8_t> streamBufs[2]{
+            std::vector<uint8_t>(reportBytes, 0),
+            std::vector<uint8_t>(reportBytes, 0)
+        };
+        OVERLAPPED ovSlots[2]{};
+        HANDLE evSlots[2]{
+            CreateEventW(nullptr, TRUE, FALSE, nullptr),
+            CreateEventW(nullptr, TRUE, FALSE, nullptr)
+        };
+        bool pendingSlots[2]{ false, false };
+
+        auto waitSlot = [&](int slot) {
+            if (!pendingSlots[slot]) {
+                return;
+            }
+            if (WaitForSingleObject(evSlots[slot], 200) != WAIT_OBJECT_0) {
+                CancelIoEx(hHid_, &ovSlots[slot]);
+            } else {
+                DWORD dummy = 0;
+                GetOverlappedResult(hHid_, &ovSlots[slot], &dummy, FALSE);
+            }
+            pendingSlots[slot] = false;
+        };
+
+        auto sendControlState = [&](bool enable, bool headsetTarget, uint8_t dacVol) {
+            uint8_t usbCopy[DS4_USB_OUTPUT_REPORT_SIZE]{};
+            {
+                std::lock_guard<std::mutex> lock(stateMu_);
+                memcpy(usbCopy, lastUsbOut_, sizeof(usbCopy));
+            }
+            uint8_t btCtrl[DS4_BT_OUTPUT_REPORT_SIZE]{};
+            uint8_t clampedVol = (dacVol > DS4_BT_AUDIO_VOLUME_MAX) ? DS4_BT_AUDIO_VOLUME_MAX : dacVol;
+            uint8_t hpVol = (enable && headsetTarget) ? clampedVol : 0x00;
+            uint8_t spkVol = (enable && !headsetTarget) ? clampedVol : 0x00;
+            if (Ds4BuildBtAudioControl0x11(
+                    btCtrl, sizeof(btCtrl),
+                    usbCopy[4], usbCopy[5],
+                    usbCopy[6], usbCopy[7], usbCopy[8],
+                    hpVol, spkVol,
+                    enable ? DS4_TRUE : DS4_FALSE, DS4_TRUE, 0x04)) {
+                std::lock_guard<std::mutex> lock(writeMu_);
+                if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE) {
+                    WriteBtOutput(hHid_, info_.outputReportLen, btCtrl);
+                }
+            }
+            audioArmed_.store(enable);
+        };
+
+        LARGE_INTEGER qpcFreq{};
+        QueryPerformanceFrequency(&qpcFreq);
+        LONGLONG nextDeadlineTick = 0;
+        bool timerActive = false;
+        auto setTimer1ms = [&](bool on) {
+            if (on && !timerActive) {
+                timerActive = (timeBeginPeriod(1) == TIMERR_NOERROR);
+            } else if (!on && timerActive) {
+                timeEndPeriod(1);
+                timerActive = false;
+            }
+        };
+
+        bool armed = false;
+        bool armedHeadset = false;
+        uint8_t armedDacVol = 0x4F;
+        AudioEqMode lastEqMode = GetAudioEqMode();
+        uint16_t frameCounter = 0;
+        int silentPkts = 0;
+        int underrunLoops = 0;
+        int slotIdx = 0;
+
+        auto sendPacket = [&](bool headsetTarget, bool encodeSilence) {
+            for (int f = 0; f < DS4_BT_AUDIO_FRAMES_PER_REPORT; ++f) {
+                if (encodeSilence) {
+                    memset(mono, 0, sizeof(mono));
+                    SbcMiniEncodeMonoFrame(
+                        sbcEnc.get(), mono,
+                        sbcFrames + (f * DS4_BT_AUDIO_SBC_FRAME_SIZE),
+                        DS4_BT_AUDIO_SBC_FRAME_SIZE);
+                } else if (headsetTarget) {
+                    SbcMiniEncodeFrame(
+                        sbcEnc.get(),
+                        left + (f * SBC_MINI_SAMPLES_PER_FRAME),
+                        right + (f * SBC_MINI_SAMPLES_PER_FRAME),
+                        sbcFrames + (f * DS4_BT_AUDIO_SBC_FRAME_SIZE),
+                        DS4_BT_AUDIO_SBC_FRAME_SIZE);
+                } else {
+                    const int16_t* l = left + (f * SBC_MINI_SAMPLES_PER_FRAME);
+                    const int16_t* r = right + (f * SBC_MINI_SAMPLES_PER_FRAME);
+                    for (size_t s = 0; s < SBC_MINI_SAMPLES_PER_FRAME; ++s) {
+                        mono[s] = static_cast<int16_t>((static_cast<int32_t>(l[s]) + static_cast<int32_t>(r[s])) / 2);
+                    }
+                    SbcMiniEncodeMonoFrame(
+                        sbcEnc.get(), mono,
+                        sbcFrames + (f * DS4_BT_AUDIO_SBC_FRAME_SIZE),
+                        DS4_BT_AUDIO_SBC_FRAME_SIZE);
+                }
+            }
+
+            waitSlot(slotIdx);
+            memset(streamBufs[slotIdx].data(), 0, streamBufs[slotIdx].size());
+            Ds4BuildBtAudioStream0x17(
+                streamBufs[slotIdx].data(), DS4_BT_AUDIO_STREAM_REPORT_SIZE,
+                frameCounter, sbcFrames, sizeof(sbcFrames),
+                headsetTarget ? DS4_TRUE : DS4_FALSE, 0x04);
+            frameCounter = static_cast<uint16_t>(frameCounter + DS4_BT_AUDIO_FRAMES_PER_REPORT);
+
+            std::lock_guard<std::mutex> lock(writeMu_);
+            if (alive_.load() && hHid_ != INVALID_HANDLE_VALUE && evSlots[slotIdx]) {
+                ResetEvent(evSlots[slotIdx]);
+                memset(&ovSlots[slotIdx], 0, sizeof(ovSlots[slotIdx]));
+                ovSlots[slotIdx].hEvent = evSlots[slotIdx];
+                DWORD written = 0;
+                BOOL ok = WriteFile(
+                    hHid_,
+                    streamBufs[slotIdx].data(),
+                    static_cast<DWORD>(reportBytes),
+                    &written,
+                    &ovSlots[slotIdx]);
+                if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                    pendingSlots[slotIdx] = true;
+                }
+            }
+            slotIdx ^= 1;
+        };
+
+        auto disarmNow = [&]() {
+            if (!armed) {
+                return;
+            }
+            waitSlot(0);
+            waitSlot(1);
+            sendControlState(false, armedHeadset, 0x00);
+            armed = false;
+            nextDeadlineTick = 0;
+            setTimer1ms(false);
+        };
+
+        while (!g_Quit.load() && !stopRequested_.load() && alive_.load()) {
+            if (pinging_.load()) {
+                armed = false;
+                audioArmed_.store(false);
+                nextDeadlineTick = 0;
+                setTimer1ms(false);
+                Sleep(25);
+                continue;
+            }
+
+            AudioRouteMode mode = static_cast<AudioRouteMode>(audioRouteMode_.load());
+            if (mode == AudioRouteMode::Off) {
+                disarmNow();
+                bool dummyActive = false;
+                ep->ReadPlaybackStereo(inL48, inR48, kChunkInSamples, dummyActive);
+                Sleep(25);
+                continue;
+            }
+
+            if (!ep->IsPlaybackActive()) {
+                silentPkts = 0;
+                underrunLoops = 0;
+                if (armed) {
+                    sendPacket(armedHeadset, true);
+                    disarmNow();
+                }
+                Sleep(20);
+                continue;
+            }
+
+            uint32_t activeRate = ep->GetSampleRate();
+            size_t needInSamples = (activeRate == UAC1_SAMPLE_RATE_ALT) ? kChunkSamples : kChunkInSamples;
+
+            size_t avail = ep->AvailableSamplePairs();
+            if (!armed) {
+                // Build a 48 ms pre-buffer cushion before arming so USB 10 ms URBs never starve BT 16 ms frames.
+                if (avail < (needInSamples * 3)) {
+                    Sleep(4);
+                    continue;
+                }
+            } else if (avail < needInSamples) {
+                // Never zero-pad mid-waveform! Wait briefly for the next 10 ms USB ISOCH URB.
+                ++underrunLoops;
+                if (underrunLoops >= 40) { // ~80 ms without USB data -> go idle cleanly
+                    disarmNow();
+                    underrunLoops = 0;
+                    Sleep(15);
+                } else {
+                    Sleep(2);
+                }
+                continue;
+            }
+            underrunLoops = 0;
+
+            // Keep ring latency bounded under ~112 ms if Windows bursts ahead.
+            if (avail > (needInSamples * 7)) {
+                ep->DiscardOldestSamplePairs(avail - (needInSamples * 3));
+            }
+
+            bool playbackActive = false;
+            size_t got = ep->ReadPlaybackStereo(inL48, inR48, needInSamples, playbackActive);
+            if (!playbackActive || got < needInSamples) {
+                continue;
+            }
+
+            bool hasSignal = false;
+            for (size_t s = 0; s < got; ++s) {
+                if (inL48[s] != 0 || inR48[s] != 0) {
+                    hasSignal = true;
+                    break;
+                }
+            }
+
+            if (hasSignal) {
+                silentPkts = 0;
+            } else {
+                ++silentPkts;
+            }
+
+            if (!armed && !hasSignal) {
+                Sleep(10);
+                continue;
+            }
+            if (armed && silentPkts >= 95) {
+                disarmNow();
+                Sleep(20);
+                continue;
+            }
+
+            AudioEqMode curEqMode = GetAudioEqMode();
+            if (!armed) {
+                AudioDspReset(dsp.get());
+                lastEqMode = curEqMode;
+            } else if (curEqMode != lastEqMode) {
+                AudioDspResetEqState(dsp.get());
+                lastEqMode = curEqMode;
+            }
+
+            AudioDspEqPreset eqPreset = (curEqMode == AudioEqMode::IncreasedHighs)
+                ? AUDIO_DSP_EQ_INCREASED_HIGHS
+                : AUDIO_DSP_EQ_RAW;
+            if (activeRate == UAC1_SAMPLE_RATE_ALT) {
+                AudioDspProcess32k(dsp.get(), inL48, inR48, kChunkSamples, left, right, eqPreset);
+            } else if (AudioDspProcess48kTo32k(dsp.get(), inL48, inR48, kChunkInSamples, left, right, eqPreset) != kChunkSamples) {
+                continue;
+            }
+
+            bool targetHeadset = (mode == AudioRouteMode::Headset) ||
+                                 (mode == AudioRouteMode::Auto && jackPlugged_.load());
+            uint8_t wantDacVol = ep->GetDs4DacVolume();
+
+            if (!armed || armedHeadset != targetHeadset || armedDacVol != wantDacVol) {
+                bool wasArmed = armed;
+                setTimer1ms(true);
+                if (!wasArmed) {
+                    SbcMiniReset(sbcEnc.get());
+                    g_Log.Log(L"Audio stream started (%u Hz -> 32 kHz SBC, %s, EQ=%s) for %s.",
+                        activeRate,
+                        targetHeadset ? L"3.5mm Jack" : L"Speaker",
+                        (curEqMode == AudioEqMode::IncreasedHighs) ? L"Increased Highs" : L"Raw",
+                        info_.serialLabel.c_str());
+                }
+                sendControlState(true, targetHeadset, wantDacVol);
+                armed = true;
+                armedHeadset = targetHeadset;
+                armedDacVol = wantDacVol;
+                if (!wasArmed) {
+                    sendPacket(armedHeadset, true);
+                    if (qpcFreq.QuadPart > 0) {
+                        LARGE_INTEGER now{};
+                        QueryPerformanceCounter(&now);
+                        nextDeadlineTick = now.QuadPart + (qpcFreq.QuadPart * 16LL) / 1000LL;
+                    }
+                }
+            }
+
+            sendPacket(armedHeadset, false);
+
+            if (qpcFreq.QuadPart > 0) {
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                // Anchor clock if OS scheduling paused too long, never accumulate negative bursts.
+                if (nextDeadlineTick < now.QuadPart - (qpcFreq.QuadPart / 20)) {
+                    nextDeadlineTick = now.QuadPart;
+                }
+                double remainMs = static_cast<double>(nextDeadlineTick - now.QuadPart) * 1000.0 /
+                    static_cast<double>(qpcFreq.QuadPart);
+                if (remainMs >= 2.0) {
+                    Sleep(static_cast<DWORD>(remainMs - 1.0));
+                }
+                while (alive_.load() && !stopRequested_.load() && !g_Quit.load() && !pinging_.load()) {
+                    QueryPerformanceCounter(&now);
+                    if (now.QuadPart >= nextDeadlineTick) {
+                        break;
+                    }
+                    Sleep(0);
+                }
+
+                // Smooth PLL rate nudge (+-0.8 ms around 16.0 ms) keeps ring centered without burst/stall jitter.
+                size_t rem = ep->AvailableSamplePairs();
+                double targetPairs = static_cast<double>(needInSamples * 3);
+                double errSamples = static_cast<double>(rem) - targetPairs;
+                double samplesPerMs = (activeRate == UAC1_SAMPLE_RATE_ALT) ? 32.0 : 48.0;
+                double nudgeMs = (errSamples / samplesPerMs) * 0.04;
+                if (nudgeMs > 0.8) nudgeMs = 0.8;
+                if (nudgeMs < -0.8) nudgeMs = -0.8;
+                double stepMs = 16.0 - nudgeMs;
+                LONGLONG stepTicks = static_cast<LONGLONG>((stepMs * static_cast<double>(qpcFreq.QuadPart)) / 1000.0 + 0.5);
+                nextDeadlineTick = now.QuadPart + stepTicks;
+            } else {
+                Sleep(16);
+            }
+        }
+
+        if (armed && alive_.load() && !stopRequested_.load()) {
+            disarmNow();
+        } else {
+            waitSlot(0);
+            waitSlot(1);
+            setTimer1ms(false);
+        }
+        if (evSlots[0]) CloseHandle(evSlots[0]);
+        if (evSlots[1]) CloseHandle(evSlots[1]);
+    }
+
     PVIGEM_CLIENT vigem_ = nullptr;
     BtHidDeviceInfo info_;
     HANDLE hHid_ = INVALID_HANDLE_VALUE;
@@ -1401,15 +1995,22 @@ private:
     std::atomic<bool> alive_{ false };
     std::atomic<bool> stopRequested_{ false };
     std::atomic<bool> pinging_{ false };
+    std::atomic<bool> audioArmed_{ false };
+    std::atomic<bool> jackPlugged_{ false };
+    std::atomic<int> audioRouteMode_{ static_cast<int>(AudioRouteMode::Auto) };
+    std::atomic<int> audioEqMode_{ static_cast<int>(AudioEqMode::Raw) };
     std::atomic<int> batteryPct_{ -1 };
     std::atomic<bool> charging_{ false };
     std::atomic<int> jitterHundredthsMs_{ -1 };
+    std::atomic<int> usbipPort_{ -1 };
     std::mutex writeMu_;
     std::mutex stateMu_;
     uint8_t lastUsbOut_[DS4_USB_OUTPUT_REPORT_SIZE]{};
 
+    std::shared_ptr<VirtualAudioEndpoint> audioEp_;
     std::thread inputThread_;
     std::thread outputThread_;
+    std::thread audioThread_;
 };
 
 std::mutex g_SessionsMu;
@@ -1731,6 +2332,15 @@ void BridgeWorker() {
             continue;
         }
 
+        if (IsUsbipInstalled()) {
+            if (g_AudioServer.Start()) {
+                g_Log.Log(L"USB/IP UAC 1.0 audio server listening on 127.0.0.1:%u.",
+                    static_cast<unsigned>(g_AudioServer.Port()));
+            } else {
+                g_Log.Log(L"Warning: USB/IP audio server failed to start.");
+            }
+        }
+
         g_Log.Log(L"Connected to ViGEmBus (multi-controller monitor ready).");
         RefreshStatusLabel();
 
@@ -1809,6 +2419,7 @@ void BridgeWorker() {
         for (auto& s : remaining) {
             s->Stop();
         }
+        g_AudioServer.Stop();
 
         vigem_disconnect(vigem);
         vigem_free(vigem);
@@ -1871,6 +2482,52 @@ void ShowTrayMenu(HWND hwnd) {
                 AppendMenuW(sub, MF_STRING | MF_ENABLED,
                     static_cast<UINT_PTR>(ID_TRAY_PING_ITEM_BASE + i),
                     L"Ping (Flash, Rumble && Chime)");
+
+                HMENU audioSub = CreatePopupMenu();
+                if (audioSub) {
+                    AudioRouteMode mode = sessions[i]->GetAudioRouteMode();
+                    bool jack = sessions[i]->IsJackPlugged();
+                    std::wstring autoLabel = jack
+                        ? L"Auto (Active: 3.5mm Jack)"
+                        : L"Auto (Active: Speaker)";
+                    AppendMenuW(audioSub,
+                        MF_STRING | (mode == AudioRouteMode::Auto ? MF_CHECKED : MF_UNCHECKED),
+                        static_cast<UINT_PTR>(ID_TRAY_AUDIO_AUTO_BASE + i),
+                        autoLabel.c_str());
+                    AppendMenuW(audioSub,
+                        MF_STRING | (mode == AudioRouteMode::Speaker ? MF_CHECKED : MF_UNCHECKED),
+                        static_cast<UINT_PTR>(ID_TRAY_AUDIO_SPEAKER_BASE + i),
+                        L"Controller Speaker");
+                    AppendMenuW(audioSub,
+                        MF_STRING | (mode == AudioRouteMode::Headset ? MF_CHECKED : MF_UNCHECKED),
+                        static_cast<UINT_PTR>(ID_TRAY_AUDIO_HEADSET_BASE + i),
+                        L"3.5mm Headphone Jack");
+                    AppendMenuW(audioSub,
+                        MF_STRING | (mode == AudioRouteMode::Off ? MF_CHECKED : MF_UNCHECKED),
+                        static_cast<UINT_PTR>(ID_TRAY_AUDIO_OFF_BASE + i),
+                        L"Audio Off");
+                    if (!IsUsbipInstalled()) {
+                        AppendMenuW(audioSub, MF_SEPARATOR, 0, nullptr);
+                        AppendMenuW(audioSub, MF_STRING | MF_GRAYED, 0,
+                            L"(Install USB/IP driver to enable)");
+                    }
+                    AppendMenuW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(audioSub), L"Audio Output");
+                }
+
+                HMENU eqSub = CreatePopupMenu();
+                if (eqSub) {
+                    AudioEqMode eq = sessions[i]->GetAudioEqMode();
+                    AppendMenuW(eqSub,
+                        MF_STRING | (eq == AudioEqMode::Raw ? MF_CHECKED : MF_UNCHECKED),
+                        static_cast<UINT_PTR>(ID_TRAY_AUDIO_EQ_RAW_BASE + i),
+                        L"Raw (Flat)");
+                    AppendMenuW(eqSub,
+                        MF_STRING | (eq == AudioEqMode::IncreasedHighs ? MF_CHECKED : MF_UNCHECKED),
+                        static_cast<UINT_PTR>(ID_TRAY_AUDIO_EQ_HIGH_BASE + i),
+                        L"Increased Highs");
+                    AppendMenuW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(eqSub), L"Audio EQ");
+                }
+
                 AppendMenuW(sub, MF_STRING | MF_ENABLED,
                     static_cast<UINT_PTR>(ID_TRAY_DISCONNECT_ITEM_BASE + i),
                     L"Disconnect Bluetooth (Power Off)");
@@ -1902,7 +2559,7 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED),
         ID_TRAY_AUTOSTART, L"Start with Windows");
     AppendMenuW(menu, MF_STRING, ID_TRAY_DRIVERS,
-        (IsViGEmBusInstalled() && IsHidHideInstalled())
+        (IsViGEmBusInstalled() && IsHidHideInstalled() && IsUsbipInstalled())
             ? L"Check Required Drivers (OK)"
             : L"Install Missing Drivers...");
     AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LOG, L"Open Log");
@@ -1923,34 +2580,49 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_COMMAND: {
         UINT cmdId = LOWORD(wParam);
-        if (cmdId >= ID_TRAY_PING_ITEM_BASE && cmdId < ID_TRAY_PING_ITEM_MAX) {
-            size_t idx = static_cast<size_t>(cmdId - ID_TRAY_PING_ITEM_BASE);
-            if (idx < g_MenuSessionKeys.size()) {
-                std::shared_ptr<ControllerSession> target;
-                {
-                    std::lock_guard<std::mutex> lock(g_SessionsMu);
-                    auto it = g_Sessions.find(g_MenuSessionKeys[idx]);
-                    if (it != g_Sessions.end()) {
-                        target = it->second;
-                    }
-                }
-                PingSessionAsync(target);
+        auto findMenuSession = [&](UINT base, UINT maxId) -> std::shared_ptr<ControllerSession> {
+            if (cmdId < base || cmdId >= maxId) {
+                return nullptr;
             }
+            size_t idx = static_cast<size_t>(cmdId - base);
+            if (idx >= g_MenuSessionKeys.size()) {
+                return nullptr;
+            }
+            std::lock_guard<std::mutex> lock(g_SessionsMu);
+            auto it = g_Sessions.find(g_MenuSessionKeys[idx]);
+            return (it != g_Sessions.end()) ? it->second : nullptr;
+        };
+
+        if (auto target = findMenuSession(ID_TRAY_PING_ITEM_BASE, ID_TRAY_PING_ITEM_MAX)) {
+            PingSessionAsync(target);
             return 0;
         }
-        if (cmdId >= ID_TRAY_DISCONNECT_ITEM_BASE && cmdId < ID_TRAY_DISCONNECT_ITEM_MAX) {
-            size_t idx = static_cast<size_t>(cmdId - ID_TRAY_DISCONNECT_ITEM_BASE);
-            if (idx < g_MenuSessionKeys.size()) {
-                std::shared_ptr<ControllerSession> target;
-                {
-                    std::lock_guard<std::mutex> lock(g_SessionsMu);
-                    auto it = g_Sessions.find(g_MenuSessionKeys[idx]);
-                    if (it != g_Sessions.end()) {
-                        target = it->second;
-                    }
-                }
-                DisconnectSessionAsync(target);
-            }
+        if (auto target = findMenuSession(ID_TRAY_DISCONNECT_ITEM_BASE, ID_TRAY_DISCONNECT_ITEM_MAX)) {
+            DisconnectSessionAsync(target);
+            return 0;
+        }
+        if (auto target = findMenuSession(ID_TRAY_AUDIO_AUTO_BASE, ID_TRAY_AUDIO_AUTO_MAX)) {
+            target->SetAudioRouteMode(AudioRouteMode::Auto);
+            return 0;
+        }
+        if (auto target = findMenuSession(ID_TRAY_AUDIO_SPEAKER_BASE, ID_TRAY_AUDIO_SPEAKER_MAX)) {
+            target->SetAudioRouteMode(AudioRouteMode::Speaker);
+            return 0;
+        }
+        if (auto target = findMenuSession(ID_TRAY_AUDIO_HEADSET_BASE, ID_TRAY_AUDIO_HEADSET_MAX)) {
+            target->SetAudioRouteMode(AudioRouteMode::Headset);
+            return 0;
+        }
+        if (auto target = findMenuSession(ID_TRAY_AUDIO_OFF_BASE, ID_TRAY_AUDIO_OFF_MAX)) {
+            target->SetAudioRouteMode(AudioRouteMode::Off);
+            return 0;
+        }
+        if (auto target = findMenuSession(ID_TRAY_AUDIO_EQ_RAW_BASE, ID_TRAY_AUDIO_EQ_RAW_MAX)) {
+            target->SetAudioEqMode(AudioEqMode::Raw);
+            return 0;
+        }
+        if (auto target = findMenuSession(ID_TRAY_AUDIO_EQ_HIGH_BASE, ID_TRAY_AUDIO_EQ_HIGH_MAX)) {
+            target->SetAudioEqMode(AudioEqMode::IncreasedHighs);
             return 0;
         }
 

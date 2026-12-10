@@ -56,6 +56,13 @@ if (-not (Test-Path $hidhideExe)) {
     Invoke-WebRequest -UseBasicParsing -Uri $hidhideUrl -OutFile $hidhideExe
 }
 
+$usbipExe = Join-Path $RedistDir "USBip-0.9.8.1-x64.exe"
+if (-not (Test-Path $usbipExe)) {
+    $usbipUrl = "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe"
+    Write-Host "Downloading USBip-win2 0.9.8.1 installer..." -ForegroundColor Cyan
+    Invoke-WebRequest -UseBasicParsing -Uri $usbipUrl -OutFile $usbipExe
+}
+
 # 3. Resolve MSI product version (X.Y.Z -> X.Y.Z.0)
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $versionFile = Join-Path $RootDir "VERSION"

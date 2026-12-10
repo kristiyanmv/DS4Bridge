@@ -5,8 +5,10 @@
 <h1 align="center">DS4Bridge</h1>
 
 <p align="center">
-  A lightweight, native C/C++ Windows system-tray utility that makes <strong>Bluetooth-connected Sony DualShock 4 controllers</strong> (<code>PID 0x09CC</code> v2 / <code>PID 0x05C4</code> v1) appear to Windows and games as standard <strong>wired USB DualShock 4 controllers</strong> (<code>VID 0x054C</code>) — <strong>not</strong> Xbox 360 controllers.
+  A lightweight, native C/C++ Windows system-tray utility that bridges <strong>Bluetooth-connected Sony DualShock 4 controllers</strong> (<code>PID 0x09CC</code> v2 / <code>PID 0x05C4</code> v1) into full-featured <strong>wired DualShock 4 controllers</strong> (<code>VID 0x054C</code>).
 </p>
+
+When connected wirelessly over Bluetooth, Windows's native HID driver leaves the DualShock 4 severely limited — exposing only basic sticks and buttons while omitting the multi-touch touchpad, 6-axis gyroscope/accelerometer, dual-motor rumble, RGB lightbar, battery telemetry, and controller audio. Because the Bluetooth report layout differs from USB, a dedicated middle layer is required to unlock Sony's extended wireless protocol and translate every feature cleanly so Windows and games see the complete controller just as if it were plugged in over USB.
 
 No `.NET` runtime, no macro bloat, and no profile configuration required — works cleanly with **UEFI Secure Boot enabled**.
 
@@ -22,15 +24,16 @@ No `.NET` runtime, no macro bloat, and no profile configuration required — wor
   - **Dual-Motor Vibration** (left heavy + right light rumble motors)
   - **RGB Lightbar & Flash** (defaults to Sony blue on connect; forwards game lightbar & flash updates)
   - **Battery & Charging Status** (live percentage + charging state from Bluetooth report byte `30`)
+  - **Windows Audio Passthrough (`usbip-win2` UAC 1.0):** Exposes each connected controller as a selectable dual-rate (`48 kHz` / `32 kHz`) Windows Sound Output device (`Speakers (DS4Bridge DS4 (<id>))`), downsamples cleanly via linear-phase Kaiser polyphase FIR, encodes real-time `32 kHz` SBC audio over Bluetooth, auto-switches between internal speaker (`0x02`) and 3.5 mm headphone jack (`0x24`), and automatically disarms audio during silence to save battery
 - **Multi-Controller Hotplug:** Automatically detects and bridges newly connected Bluetooth DS4 controllers on arrival (`WM_DEVICECHANGE`).
 - **Automatic HidHide Cloaking:** Automatically checks and hides newly connected Bluetooth DS4 instances via `HidHideCLI.exe` during discovery/scan so games never suffer double-input.
 - **System Tray Controls** (right-click or double-left-click tray icon):
   - **Live Status & Battery %** in tooltip and menu (`#1: DS4 v2 (<serial>) - 87%`)
   - **BT Jitter (System Info):** Live per-controller Bluetooth packet arrival jitter (`ms`)
-  - **Per-Controller Submenus (Ping & Disconnect):** Each controller opens a submenu with **Ping (Flash, Rumble & Chime)** and **Disconnect Bluetooth (Power Off)**, plus **Ping All Controllers** and **Disconnect All Controllers** (uses `IOCTL_BTH_DISCONNECT_DEVICE` directly, falling back to an explained UAC prompt only if the Bluetooth driver restricts it)
+  - **Per-Controller Submenus (Ping, Audio Output, Audio EQ & Disconnect):** Each controller opens a submenu with **Ping (Flash, Rumble & Chime)**, **Audio Output** (`Auto` with 3.5 mm jack detection, `Controller Speaker`, `3.5mm Headphone Jack`, `Audio Off`), **Audio EQ** (`Raw (Flat)`, `Increased Highs`), and **Disconnect Bluetooth (Power Off)**, plus **Ping All Controllers** and **Disconnect All Controllers** (uses `IOCTL_BTH_DISCONNECT_DEVICE` directly, falling back to an explained UAC prompt only if the Bluetooth driver restricts it)
   - **Release All Controllers / Reconnect & Scan Controllers:** Cleanly unplugs virtual controllers and closes raw HID handles on demand
   - **Start with Windows:** Toggle autostart directly from the tray right-click menu
-  - **Check / Install Required Drivers:** Built-in detection and installation for `ViGEmBus` and `HidHide`
+  - **Check / Install Required Drivers:** Built-in detection and installation for `ViGEmBus`, `HidHide`, and `usbip-win2` (bundled offline in the MSI and auto-cleaned after installation)
   - **Open Log / `--console` mode:** Live shared logging to `%LocalAppData%\DS4Bridge\ds4bridge.log`
 
 ---
@@ -65,6 +68,7 @@ flowchart LR
 - Runtime drivers (installed automatically by `DS4Bridge.msi`, the tray app, or `setup_app.ps1`):
   - [ViGEmBus](https://github.com/nefarius/ViGEmBus) (`1.22.0`)
   - [HidHide](https://github.com/nefarius/HidHide) (`1.5.230`)
+  - [usbip-win2](https://github.com/vadimgrn/usbip-win2) (`0.9.8.1`, Microsoft-signed USB/IP UDE driver for selectable Windows Sound devices)
 
 ### 1. Build App, MSI Installer & Run Protocol Unit Tests
 ```powershell
@@ -112,7 +116,9 @@ DS4Bridge/
 │   ├── Crc32.h / Crc32.c      # IEEE 802.3 CRC-32 with BT 0xA1 / 0xA2 / 0xA3 transaction seeds
 │   ├── Ds4Descriptors.h       # DualShock 4 report constants & USB HID descriptor
 │   ├── Ds4Protocol.h / .c     # BT 0x11/0x05/0x01 <-> USB 0x01/0x02/0x05 & BT 0x17 audio report formatting
-│   └── SbcMini.h / .c         # Minimal Bluetooth A2DP SBC encoder (32 kHz, 8 subbands, 16 blocks, Joint Stereo)
+│   ├── SbcMini.h / .c         # Minimal Bluetooth A2DP SBC encoder (32 kHz, 8 subbands, 16 blocks, Joint Stereo)
+│   ├── Uac1Device.h / .c      # USB Audio Class 1.0 (32 kHz PCM) descriptors, Feature Unit controls & ring buffer
+│   └── UsbipAudioServer.h/.cpp# Localhost USB/IP v1.1.1 server exposing per-controller Windows playback endpoints
 ├── installer/
 │   ├── DS4Bridge.wxs          # WiX v3 MSI definition (app, driver check/install, autostart features)
 │   └── License.rtf            # Setup license notice
@@ -134,3 +140,4 @@ Protocol details and client libraries in `reference/` are derived from:
 - [ViGEmBus](https://github.com/nefarius/ViGEmBus) & [ViGEmClient](https://github.com/nefarius/ViGEmClient) by Nefarius Software Solutions e.U. (BSD 3-Clause / MIT)
 - [HidHide](https://github.com/nefarius/HidHide) by Nefarius Software Solutions e.U.
 - [DS4Windows](https://github.com/schmaldeo/DS4Windows) (`DS4Device.cs`, `Crc32.cs`, `DS4Sixaxis.cs`)
+- [usbip-win2](https://github.com/vadimgrn/usbip-win2) by Vadym Hrynchyshyn (Microsoft WHLK/attestation-signed Windows USB/IP UDE driver)

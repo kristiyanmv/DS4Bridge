@@ -335,7 +335,7 @@ int SbcMiniEncodeFrame(
                 normalized = enc->subbandSamples[ch][block * SBC_MINI_SUBBANDS + band] / limit;
                 q = (long)((normalized + 1.0) * (double)levels * 0.5);
                 if (q < 0) q = 0;
-                if ((uint32_t)q > levels) q = (long)levels;
+                if ((uint32_t)q >= levels) q = (long)(levels - 1u);
                 PutBitsMsb(outFrame109, SBC_MINI_FRAME_SIZE, &bitPos, (uint32_t)q, bits);
             }
         }

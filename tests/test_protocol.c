@@ -7,6 +7,8 @@
 #include "../src/Ds4Descriptors.h"
 #include "../src/Ds4Protocol.h"
 #include "../src/SbcMini.h"
+#include "../src/AudioDsp.h"
+#include "../src/Uac1Device.h"
 
 static void WriteLE32(uint8_t* dst, uint32_t v)
 {
@@ -180,7 +182,7 @@ static void TestSbcAndBtAudioReports(void)
             DS4_BT_AUDIO_SBC_FRAME_SIZE) == 1);
         assert(sbcFrames[f * DS4_BT_AUDIO_SBC_FRAME_SIZE + 0] == 0x9Cu);
         assert(sbcFrames[f * DS4_BT_AUDIO_SBC_FRAME_SIZE + 1] == 0x7Fu);
-        assert(sbcFrames[f * DS4_BT_AUDIO_SBC_FRAME_SIZE + 2] == 48u);
+        assert(sbcFrames[f * DS4_BT_AUDIO_SBC_FRAME_SIZE + 2] == SBC_MINI_BITPOOL);
     }
 
     assert(Ds4BuildBtAudioControl0x11(
@@ -207,6 +209,108 @@ static void TestSbcAndBtAudioReports(void)
     assert(ReadLE32(stream + DS4_BT_AUDIO_STREAM_REPORT_SIZE - 4) == expectedCrc);
 }
 
+static void TestUac1DeviceAndRing(void)
+{
+    Uac1Device dev;
+    Uac1ControlSetup setup;
+    uint8_t buf[256];
+    size_t inLen = 0;
+    uint8_t pcmBytes[16];
+    int16_t left[4], right[4];
+
+    Uac1DeviceInit(&dev, 1, "DS4Bridge (8430953c501a)", "DS4B-1");
+    assert(dev.deviceDesc[0] == 18 && dev.deviceDesc[1] == 1);
+    assert(dev.configDesc[0] == 9 && dev.configDesc[2] == UAC1_CONFIG_DESC_LEN);
+    assert(Uac1IsPlaybackActive(&dev) == 0);
+
+    /* GET_DESCRIPTOR Config */
+    {
+        uint8_t raw[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0xFF, 0x00 };
+        assert(Uac1ParseSetup(raw, sizeof(raw), &setup) == 1);
+        assert(Uac1HandleControl(&dev, &setup, NULL, 0, buf, sizeof(buf), &inLen) == 0);
+        assert(inLen == UAC1_CONFIG_DESC_LEN);
+    }
+
+    /* SET_CONFIGURATION 1 */
+    {
+        uint8_t raw[8] = { 0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        assert(Uac1ParseSetup(raw, sizeof(raw), &setup) == 1);
+        assert(Uac1HandleControl(&dev, &setup, NULL, 0, buf, sizeof(buf), &inLen) == 0);
+    }
+
+    /* SET_INTERFACE iface=1 alt=1 */
+    {
+        uint8_t raw[8] = { 0x01, 0x0B, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00 };
+        assert(Uac1ParseSetup(raw, sizeof(raw), &setup) == 1);
+        assert(Uac1HandleControl(&dev, &setup, NULL, 0, buf, sizeof(buf), &inLen) == 0);
+        assert(Uac1IsPlaybackActive(&dev) == 1);
+    }
+
+    /* Endpoint SAMPLING_FREQ GET_CUR == 48000, SET_CUR 32000 & 48000 */
+    {
+        uint8_t raw[8] = { 0xA2, 0x81, 0x00, 0x01, 0x01, 0x00, 0x03, 0x00 };
+        uint8_t setRaw[8] = { 0x22, 0x01, 0x00, 0x01, 0x01, 0x00, 0x03, 0x00 };
+        uint8_t rate32k[3] = { 0x00u, 0x7Du, 0x00u };
+        uint8_t rate48k[3] = { 0x80u, 0xBBu, 0x00u };
+        assert(Uac1ParseSetup(raw, sizeof(raw), &setup) == 1);
+        assert(Uac1HandleControl(&dev, &setup, NULL, 0, buf, sizeof(buf), &inLen) == 0);
+        assert(inLen == 3);
+        assert(((uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16)) == 48000u);
+
+        assert(Uac1ParseSetup(setRaw, sizeof(setRaw), &setup) == 1);
+        assert(Uac1HandleControl(&dev, &setup, rate32k, sizeof(rate32k), buf, sizeof(buf), &inLen) == 0);
+        assert(dev.sampleRate == 32000u);
+        assert(Uac1HandleControl(&dev, &setup, rate48k, sizeof(rate48k), buf, sizeof(buf), &inLen) == 0);
+        assert(dev.sampleRate == 48000u);
+    }
+
+    memset(pcmBytes, 0, sizeof(pcmBytes));
+    pcmBytes[0] = 0x34; pcmBytes[1] = 0x12; /* L = 0x1234 */
+    pcmBytes[2] = 0x78; pcmBytes[3] = 0x56; /* R = 0x5678 */
+    assert(Uac1WritePlaybackPcmBytes(&dev, pcmBytes, 4) == 4);
+    assert(Uac1AvailableSamplePairs(&dev) == 1);
+    assert(Uac1ReadPlaybackStereo(&dev, left, right, 4) == 1);
+    assert(left[0] == 0x1234 && right[0] == 0x5678 && left[1] == 0);
+}
+
+static void TestAudioDspPipeline(void)
+{
+    AudioDspState dsp;
+    int16_t inL[AUDIO_DSP_IN_CHUNK_SAMPLES];
+    int16_t inR[AUDIO_DSP_IN_CHUNK_SAMPLES];
+    int16_t outL[AUDIO_DSP_OUT_CHUNK_SAMPLES];
+    int16_t outR[AUDIO_DSP_OUT_CHUNK_SAMPLES];
+    size_t i;
+    double rawRms = 0.0;
+    double highRms = 0.0;
+
+    AudioDspInit(&dsp);
+
+    /* Measure 10 kHz tone gain: Increased Highs should noticeably lift 10 kHz over Raw. */
+    for (i = 0; i < AUDIO_DSP_IN_CHUNK_SAMPLES; ++i) {
+        double t = (double)i / 48000.0;
+        int16_t s = (int16_t)(8000.0 * sin(2.0 * 3.14159265358979323846 * 10000.0 * t));
+        inL[i] = s;
+        inR[i] = s;
+    }
+
+    assert(AudioDspProcess48kTo32k(
+        &dsp, inL, inR, AUDIO_DSP_IN_CHUNK_SAMPLES, outL, outR, AUDIO_DSP_EQ_RAW) == AUDIO_DSP_OUT_CHUNK_SAMPLES);
+    for (i = 128; i < AUDIO_DSP_OUT_CHUNK_SAMPLES; ++i) {
+        rawRms += (double)outL[i] * (double)outL[i];
+    }
+
+    AudioDspReset(&dsp);
+    assert(AudioDspProcess48kTo32k(
+        &dsp, inL, inR, AUDIO_DSP_IN_CHUNK_SAMPLES, outL, outR, AUDIO_DSP_EQ_INCREASED_HIGHS) == AUDIO_DSP_OUT_CHUNK_SAMPLES);
+    for (i = 128; i < AUDIO_DSP_OUT_CHUNK_SAMPLES; ++i) {
+        highRms += (double)outL[i] * (double)outL[i];
+    }
+
+    assert(rawRms > 1000.0);
+    assert(highRms > rawRms * 1.8); /* > +2.5 dB real power boost at 10 kHz */
+}
+
 int main(void)
 {
     TestDescriptorSize();
@@ -216,6 +320,8 @@ int main(void)
     TestBtCalib0x05ToUsb0x02();
     TestUsbOutput0x05ToBt0x11();
     TestSbcAndBtAudioReports();
+    TestUac1DeviceAndRing();
+    TestAudioDspPipeline();
 
     printf("All DS4 protocol unit tests passed!\n");
     return 0;

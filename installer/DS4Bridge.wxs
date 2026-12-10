@@ -22,7 +22,7 @@
     <Icon Id="AppIcon.ico" SourceFile="$(var.AssetsDir)\ds4bridge.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
 
-    <!-- Check if ViGEmBus and HidHide kernel services are already registered -->
+    <!-- Check if ViGEmBus, HidHide, and USB/IP kernel services are already registered -->
     <Property Id="VIGEMBUS_INSTALLED" Secure="yes">
       <RegistrySearch Id="FindViGEmBusService"
                       Root="HKLM"
@@ -36,6 +36,15 @@
       <RegistrySearch Id="FindHidHideService"
                       Root="HKLM"
                       Key="SYSTEM\CurrentControlSet\Services\HidHide"
+                      Name="ImagePath"
+                      Type="raw"
+                      Win64="yes" />
+    </Property>
+
+    <Property Id="USBIP_INSTALLED" Secure="yes">
+      <RegistrySearch Id="FindUsbipService"
+                      Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\usbip2_ude"
                       Name="ImagePath"
                       Type="raw"
                       Win64="yes" />
@@ -79,11 +88,22 @@
 
     <DirectoryRef Id="RedistFolder">
       <Component Id="CmpDriverRedist" Guid="5A9E3C12-7D4F-4A88-8C21-9E0B3F4A5678" Win64="yes">
+        <!-- Skip staging installers on disk if all three drivers are already installed, and clean up post-setup -->
+        <Condition>NOT (VIGEMBUS_INSTALLED AND HIDHIDE_INSTALLED AND USBIP_INSTALLED)</Condition>
+        <RegistryValue Root="HKLM"
+                       Key="Software\DS4Bridge"
+                       Name="RedistStaged"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
         <File Id="ViGEmBusInstallerExe"
-              Source="$(var.RedistDir)\ViGEmBus_1.22.0_x64_x86_arm64.exe"
-              KeyPath="yes" />
+              Source="$(var.RedistDir)\ViGEmBus_1.22.0_x64_x86_arm64.exe" />
         <File Id="HidHideInstallerExe"
               Source="$(var.RedistDir)\HidHide_1.5.230_x64.exe" />
+        <File Id="UsbipInstallerExe"
+              Source="$(var.RedistDir)\USBip-0.9.8.1-x64.exe" />
+        <RemoveFile Id="RemoveLeftoverRedistExes" Name="*.exe" On="uninstall" />
+        <RemoveFolder Id="RemoveRedistFolder" On="uninstall" />
       </Component>
     </DirectoryRef>
 
@@ -122,8 +142,8 @@
     </Feature>
 
     <Feature Id="FeatDrivers"
-             Title="Install Required Drivers (ViGEmBus &amp; HidHide)"
-             Description="Checks whether ViGEmBus and HidHide are present on your PC and installs any missing drivers automatically after setup."
+             Title="Install Required Drivers (ViGEmBus, HidHide &amp; USB/IP Audio)"
+             Description="Checks whether ViGEmBus, HidHide, and USB/IP Audio (usbip2) are present on your PC and installs any missing drivers automatically after setup."
              Level="1">
       <ComponentRef Id="CmpDriverRedist" />
     </Feature>
@@ -172,7 +192,7 @@
 
     <InstallExecuteSequence>
       <Custom Action="RegisterHidHideApp" Before="InstallFinalize">NOT (REMOVE~="ALL") AND HIDHIDE_INSTALLED</Custom>
-      <Custom Action="InstallMissingDrivers" After="InstallFinalize">(&amp;FeatDrivers = 3) AND NOT (VIGEMBUS_INSTALLED AND HIDHIDE_INSTALLED)</Custom>
+      <Custom Action="InstallMissingDrivers" After="InstallFinalize">(&amp;FeatDrivers = 3) AND NOT (VIGEMBUS_INSTALLED AND HIDHIDE_INSTALLED AND USBIP_INSTALLED)</Custom>
     </InstallExecuteSequence>
   </Product>
 </Wix>
