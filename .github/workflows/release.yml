@@ -1,0 +1,142 @@
+name: Build and Release MSI
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.2.0). Leave blank to use VERSION file / commit tag or auto-bump patch."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch existing tags
+        shell: pwsh
+        run: git fetch --tags --force
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Normalize-SemVer([string]$raw) {
+            $clean = $raw.Trim().TrimStart('v', 'V')
+            if ($clean -notmatch '^\d+\.\d+\.\d+$') {
+              throw "Invalid version '$raw'. Expected MAJOR.MINOR.PATCH (e.g. 1.2.0)."
+            }
+            return $clean
+          }
+
+          $existingTags = @(git tag --list "v*" | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
+          $chosen = $null
+          $source = $null
+
+          # 1. Explicit manual workflow_dispatch input wins
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $chosen = Normalize-SemVer $env:INPUT_VERSION
+            $source = "workflow_dispatch input"
+            if ($existingTags -contains "v$chosen") {
+              throw "Tag v$chosen already exists. Choose a new version number."
+            }
+          }
+
+          # 2. Explicit [version: X.Y.Z] or [release: X.Y.Z] marker in merge/commit message
+          if (-not $chosen -and -not [string]::IsNullOrWhiteSpace($env:COMMIT_MSG)) {
+            $m = [regex]::Match($env:COMMIT_MSG, '(?i)\[(?:version|ver|release)\s*:\s*v?(\d+\.\d+\.\d+)\]')
+            if ($m.Success) {
+              $chosen = $m.Groups[1].Value
+              $source = "commit message marker"
+              if ($existingTags -contains "v$chosen") {
+                throw "Tag v$chosen (from commit message) already exists."
+              }
+            }
+          }
+
+          # 3. VERSION file in repo root (used directly if v<VERSION> tag does not exist yet)
+          if (-not $chosen -and (Test-Path "VERSION")) {
+            $fileVer = Normalize-SemVer (Get-Content "VERSION" -Raw)
+            if ($existingTags -notcontains "v$fileVer") {
+              $chosen = $fileVer
+              $source = "VERSION file"
+            }
+          }
+
+          # 4. Fallback: increment patch from the highest existing vX.Y.Z tag (or VERSION file)
+          if (-not $chosen) {
+            $parsed = @()
+            foreach ($t in $existingTags) {
+              $parsed += [version]($t.TrimStart('v'))
+            }
+            if ((Test-Path "VERSION")) {
+              $parsed += [version](Normalize-SemVer (Get-Content "VERSION" -Raw))
+            }
+            $highest = ($parsed | Sort-Object -Descending | Select-Object -First 1)
+            if (-not $highest) {
+              $chosen = "1.0.0"
+            } else {
+              $chosen = "{0}.{1}.{2}" -f $highest.Major, $highest.Minor, ($highest.Build + 1)
+            }
+            $source = "auto-increment patch"
+          }
+
+          $tag = "v$chosen"
+          Write-Host "Resolved version: $chosen (tag: $tag, source: $source)"
+          "version=$chosen" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "source=$source" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build DS4BridgeApp.exe, run tests, and build DS4Bridge.msi
+        shell: pwsh
+        run: |
+          .\scripts\build_msi.ps1 -Configuration Release -Version "${{ steps.ver.outputs.version }}" -SkipIceValidation
+          $msiPath = "dist\DS4Bridge.msi"
+          $versionedMsi = "dist\DS4Bridge-v${{ steps.ver.outputs.version }}-x64.msi"
+          Copy-Item $msiPath $versionedMsi -Force
+
+      - name: Upload MSI build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DS4Bridge-v${{ steps.ver.outputs.version }}-x64
+          path: |
+            dist\DS4Bridge-v${{ steps.ver.outputs.version }}-x64.msi
+            dist\DS4BridgeApp.exe
+
+      - name: Create GitHub Release with generated release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $msi = "dist\DS4Bridge-v$ver-x64.msi"
+          $exe = "dist\DS4BridgeApp.exe"
+
+          gh release create $tag `
+            $msi `
+            $exe `
+            --target "${{ github.sha }}" `
+            --title "DS4Bridge $tag" `
+            --generate-notes

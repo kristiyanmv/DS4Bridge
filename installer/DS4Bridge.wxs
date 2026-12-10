@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <?ifndef ProductVersion ?>
+    <?define ProductVersion = "1.0.0.0" ?>
+  <?endif?>
   <Product Id="*"
            Name="DS4Bridge"
            Language="1033"
-           Version="1.0.0.0"
+           Version="$(var.ProductVersion)"
            Manufacturer="DS4Bridge"
            UpgradeCode="9E3B6C1D-4F2A-4D7E-A813-5C2F91D6E4B0">
     <Package InstallerVersion="500"

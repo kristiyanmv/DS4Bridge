@@ -1,7 +1,9 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
-    [switch]$SkipAppBuild
+    [switch]$SkipAppBuild,
+    [string]$Version = "",
+    [switch]$SkipIceValidation
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,13 +56,32 @@ if (-not (Test-Path $hidhideExe)) {
     Invoke-WebRequest -UseBasicParsing -Uri $hidhideUrl -OutFile $hidhideExe
 }
 
-# 3. Compile and link DS4Bridge.msi
+# 3. Resolve MSI product version (X.Y.Z -> X.Y.Z.0)
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $versionFile = Join-Path $RootDir "VERSION"
+    if (Test-Path $versionFile) {
+        $Version = (Get-Content $versionFile -Raw).Trim()
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = "1.0.0.0"
+}
+$Version = $Version.Trim().TrimStart('v', 'V')
+if ($Version -match '^\d+\.\d+\.\d+$') {
+    $Version = "$Version.0"
+}
+if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "Invalid MSI version '$Version'. Expected X.Y.Z or X.Y.Z.W."
+}
+
+# 4. Compile and link DS4Bridge.msi
 $wxsPath = Join-Path $InstallerDir "DS4Bridge.wxs"
 $wixobjPath = Join-Path $ObjDir "DS4Bridge.wixobj"
 $msiOut = Join-Path $DistDir "DS4Bridge.msi"
 
-Write-Host "Compiling WiX source..." -ForegroundColor Cyan
+Write-Host "Compiling WiX source (Version=$Version)..." -ForegroundColor Cyan
 & $candle -nologo -arch x64 `
+    -dProductVersion="$Version" `
     -dDistDir="$DistDir" `
     -dRedistDir="$RedistDir" `
     -dInstallerDir="$InstallerDir" `
@@ -73,12 +94,17 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Linking DS4Bridge.msi..." -ForegroundColor Cyan
-& $light -nologo `
-    -ext (Join-Path $ToolsWix "WixUIExtension.dll") `
-    -ext (Join-Path $ToolsWix "WixUtilExtension.dll") `
-    -cultures:en-us `
-    -out $msiOut `
-    $wixobjPath
+$lightArgs = @(
+    "-nologo",
+    "-ext", (Join-Path $ToolsWix "WixUIExtension.dll"),
+    "-ext", (Join-Path $ToolsWix "WixUtilExtension.dll"),
+    "-cultures:en-us"
+)
+if ($SkipIceValidation) {
+    $lightArgs += "-sval"
+}
+$lightArgs += @("-out", $msiOut, $wixobjPath)
+& $light @lightArgs
 if ($LASTEXITCODE -ne 0) {
     throw "light.exe failed with exit code $LASTEXITCODE"
 }
