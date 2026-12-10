@@ -123,6 +123,104 @@ jobs:
             dist\DS4Bridge-v${{ steps.ver.outputs.version }}-x64.msi
             dist\DS4BridgeApp.exe
 
+      - name: Generate release notes with full change summary
+        id: notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $sha = "${{ github.sha }}"
+
+          $prevTag = $null
+          try {
+            $candidate = (git describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*" "$sha^" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($candidate)) {
+              $prevTag = $candidate.Trim()
+            }
+          } catch {}
+
+          $range = if ($prevTag) { "$prevTag..$sha" } else { $sha }
+
+          $lines = New-Object System.Collections.Generic.List[string]
+          $lines.Add("## DS4Bridge $tag")
+          $lines.Add("")
+
+          # Pull GitHub's native PR/contributor summary when available
+          $ghNotesBody = ""
+          try {
+            if ($prevTag) {
+              $ghNotesBody = gh api "repos/${{ github.repository }}/releases/generate-notes" `
+                -f tag_name="$tag" `
+                -f target_commitish="$sha" `
+                -f previous_tag_name="$prevTag" `
+                --jq ".body"
+            } else {
+              $ghNotesBody = gh api "repos/${{ github.repository }}/releases/generate-notes" `
+                -f tag_name="$tag" `
+                -f target_commitish="$sha" `
+                --jq ".body"
+            }
+          } catch {
+            $ghNotesBody = ""
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($ghNotesBody)) {
+            $lines.Add($ghNotesBody.Trim())
+            $lines.Add("")
+          }
+
+          # Append detailed commit-by-commit change summary
+          $lines.Add("### Detailed Changes")
+          $commits = @(git log $range --no-merges --format="__COMMIT__%h%x09%an%x09%s%n%b")
+          $hasCommitDetails = $false
+          foreach ($entry in $commits) {
+            if ($entry.StartsWith("__COMMIT__")) {
+              $hasCommitDetails = $true
+              $parts = $entry.Substring(10) -split "`t", 3
+              $hash = $parts[0]
+              $author = $parts[1]
+              $subject = $parts[2]
+              $lines.Add("- **$subject** (``$hash`` by $author)")
+            } elseif (-not [string]::IsNullOrWhiteSpace($entry)) {
+              $lines.Add("  $($entry.Trim())")
+            }
+          }
+
+          if (-not $hasCommitDetails) {
+            $mergeCommits = @(git log $range --format="- **%s** (``%h`` by %an)")
+            foreach ($mc in $mergeCommits) {
+              if (-not [string]::IsNullOrWhiteSpace($mc)) {
+                $lines.Add($mc)
+              }
+            }
+          }
+
+          # Append changed files stat summary
+          $lines.Add("")
+          $lines.Add("### Files Changed")
+          $lines.Add('```text')
+          if ($prevTag) {
+            $statLines = @(git diff --stat "$prevTag" "$sha")
+          } else {
+            $firstCommit = (git rev-list --max-parents=0 "$sha" | Select-Object -First 1)
+            if ($firstCommit -and $firstCommit -ne $sha) {
+              $statLines = @(git diff --stat "$firstCommit" "$sha")
+            } else {
+              $statLines = @(git show --stat --format="" "$sha")
+            }
+          }
+          foreach ($sl in $statLines) {
+            if (-not [string]::IsNullOrWhiteSpace($sl)) {
+              $lines.Add($sl)
+            }
+          }
+          $lines.Add('```')
+
+          $lines | Out-File -FilePath "release_notes.md" -Encoding utf8
+          Get-Content "release_notes.md"
+
       - name: Create GitHub Release with generated release notes
         shell: pwsh
         env:
@@ -139,4 +237,4 @@ jobs:
             $exe `
             --target "${{ github.sha }}" `
             --title "DS4Bridge $tag" `
-            --generate-notes
+            --notes-file "release_notes.md"

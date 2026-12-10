@@ -1,10 +1,12 @@
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "../src/Crc32.h"
 #include "../src/Ds4Descriptors.h"
 #include "../src/Ds4Protocol.h"
+#include "../src/SbcMini.h"
 
 static void WriteLE32(uint8_t* dst, uint32_t v)
 {
@@ -154,6 +156,57 @@ static void TestUsbOutput0x05ToBt0x11(void)
     assert(ReadLE32(btOut + DS4_BT_OUTPUT_REPORT_SIZE - 4) == expectedCrc);
 }
 
+static void TestSbcAndBtAudioReports(void)
+{
+    SbcMiniEncoder enc;
+    int16_t pcm[SBC_MINI_SAMPLES_PER_FRAME];
+    uint8_t sbcFrames[DS4_BT_AUDIO_FRAMES_PER_REPORT * DS4_BT_AUDIO_SBC_FRAME_SIZE];
+    uint8_t ctrl[DS4_BT_OUTPUT_REPORT_SIZE];
+    uint8_t stream[DS4_BT_AUDIO_STREAM_REPORT_SIZE];
+    uint32_t expectedCrc;
+    int f;
+    int i;
+
+    SbcMiniInit(&enc);
+    for (f = 0; f < DS4_BT_AUDIO_FRAMES_PER_REPORT; ++f) {
+        for (i = 0; i < SBC_MINI_SAMPLES_PER_FRAME; ++i) {
+            double t = (double)(f * SBC_MINI_SAMPLES_PER_FRAME + i) / (double)SBC_MINI_SAMPLE_RATE;
+            pcm[i] = (int16_t)(12000.0 * sin(2.0 * 3.14159265358979323846 * 1000.0 * t));
+        }
+        assert(SbcMiniEncodeMonoFrame(
+            &enc,
+            pcm,
+            sbcFrames + (f * DS4_BT_AUDIO_SBC_FRAME_SIZE),
+            DS4_BT_AUDIO_SBC_FRAME_SIZE) == 1);
+        assert(sbcFrames[f * DS4_BT_AUDIO_SBC_FRAME_SIZE + 0] == 0x9Cu);
+        assert(sbcFrames[f * DS4_BT_AUDIO_SBC_FRAME_SIZE + 1] == 0x7Fu);
+        assert(sbcFrames[f * DS4_BT_AUDIO_SBC_FRAME_SIZE + 2] == 48u);
+    }
+
+    assert(Ds4BuildBtAudioControl0x11(
+        ctrl, sizeof(ctrl), 0xC8, 0xC8, 0xFF, 0xFF, 0xFF, 0x00, 0x60, DS4_TRUE, DS4_TRUE, 0x04) == true);
+    assert(ctrl[0] == 0x11);
+    assert(ctrl[2] == 0xA0);
+    assert(ctrl[3] == 0xF7);
+    assert(ctrl[21] == 0x00);
+    assert(ctrl[24] == DS4_BT_AUDIO_VOLUME_MAX);
+    assert(ctrl[25] == 0x85);
+    expectedCrc = Ds4Crc32WithPrefix(DS4_BT_CRC_SEED_OUTPUT, ctrl, DS4_BT_OUTPUT_REPORT_SIZE - 4);
+    assert(ReadLE32(ctrl + DS4_BT_OUTPUT_REPORT_SIZE - 4) == expectedCrc);
+
+    assert(Ds4BuildBtAudioStream0x17(
+        stream, sizeof(stream), 0x0104u, sbcFrames, sizeof(sbcFrames), DS4_FALSE, 0x04) == true);
+    assert(stream[0] == 0x17);
+    assert(stream[1] == 0x44);
+    assert(stream[2] == 0xA0);
+    assert(stream[3] == 0x04);
+    assert(stream[4] == 0x01);
+    assert(stream[5] == DS4_BT_AUDIO_TARGET_SPEAKER);
+    assert(memcmp(stream + 6, sbcFrames, sizeof(sbcFrames)) == 0);
+    expectedCrc = Ds4Crc32WithPrefix(DS4_BT_CRC_SEED_OUTPUT, stream, DS4_BT_AUDIO_STREAM_REPORT_SIZE - 4);
+    assert(ReadLE32(stream + DS4_BT_AUDIO_STREAM_REPORT_SIZE - 4) == expectedCrc);
+}
+
 int main(void)
 {
     TestDescriptorSize();
@@ -162,6 +215,7 @@ int main(void)
     TestBtBasic0x01Fallback();
     TestBtCalib0x05ToUsb0x02();
     TestUsbOutput0x05ToBt0x11();
+    TestSbcAndBtAudioReports();
 
     printf("All DS4 protocol unit tests passed!\n");
     return 0;
