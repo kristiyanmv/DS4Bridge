@@ -698,11 +698,7 @@ void DetachUsbipAudioPort(int usbipPort) {
     std::wstring args = L"detach -p " + std::to_wstring(usbipPort);
     std::string out;
     DWORD ec = 1;
-    if (!RunProcessCapture(cli, args, out, ec) || ec != 0) {
-        if (!IsProcessElevated()) {
-            RunProcessElevated(cli, args);
-        }
-    }
+    RunProcessCapture(cli, args, out, ec);
 }
 
 void WaitForWindowsInstallerIdle() {
@@ -1207,12 +1203,12 @@ public:
         }
 
         int portToDetach = usbipPort_.exchange(-1);
+        if (portToDetach > 0) {
+            DetachUsbipAudioPort(portToDetach);
+        }
         if (audioEp_) {
             g_AudioServer.RemoveEndpoint(audioEp_);
             audioEp_.reset();
-        }
-        if (portToDetach > 0) {
-            DetachUsbipAudioPort(portToDetach);
         }
 
         if (target_) {
