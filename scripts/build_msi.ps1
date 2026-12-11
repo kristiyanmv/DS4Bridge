@@ -21,7 +21,11 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ObjDir | Out-Null
 
 if (-not $SkipAppBuild) {
-    & (Join-Path $PSScriptRoot "build_app.ps1") -Configuration $Configuration
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        & (Join-Path $PSScriptRoot "build_app.ps1") -Configuration $Configuration -Version $Version
+    } else {
+        & (Join-Path $PSScriptRoot "build_app.ps1") -Configuration $Configuration
+    }
 }
 
 $appExe = Join-Path $DistDir "DS4BridgeApp.exe"

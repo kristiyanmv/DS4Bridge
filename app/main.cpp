@@ -55,6 +55,8 @@ constexpr UINT ID_TRAY_EXIT = 1009;
 constexpr UINT ID_TRAY_JITTER = 1010;
 constexpr UINT ID_TRAY_DISCONNECT_ALL = 1011;
 constexpr UINT ID_TRAY_DEBUGGER = 1012;
+constexpr UINT ID_TRAY_ABOUT_VERSION = 1013;
+constexpr UINT ID_TRAY_ABOUT_REPO = 1014;
 constexpr UINT ID_TRAY_PING_ITEM_BASE = 2000;
 constexpr UINT ID_TRAY_PING_ITEM_MAX = 2064;
 constexpr UINT ID_TRAY_DISCONNECT_ITEM_BASE = 2100;
@@ -88,6 +90,15 @@ enum class AudioEqMode : int {
 
 UsbipAudioServer g_AudioServer;
 std::atomic<bool> g_UsbipAttachElevDeclined{ false };
+
+#define DS4_WIDE_LITERAL_IMPL(x) L## #x
+#define DS4_WIDE_LITERAL(x) DS4_WIDE_LITERAL_IMPL(x)
+#ifdef DS4BRIDGE_VERSION
+constexpr wchar_t kAppVersion[] = DS4_WIDE_LITERAL(DS4BRIDGE_VERSION);
+#else
+constexpr wchar_t kAppVersion[] = L"1.4.1";
+#endif
+constexpr wchar_t kRepoUrl[] = L"https://github.com/kristiyanmv/DS4Bridge";
 
 constexpr wchar_t kWindowClassName[] = L"DS4BridgeHiddenWindow";
 constexpr wchar_t kMutexName[] = L"Local\\DS4BridgeApp_Singleton";
@@ -2599,6 +2610,16 @@ void ShowTrayMenu(HWND hwnd) {
             ? L"Check Required Drivers (OK)"
             : L"Install Missing Drivers...");
     AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LOG, L"Open Log");
+
+    HMENU aboutSub = CreatePopupMenu();
+    if (aboutSub) {
+        std::wstring verLabel = std::wstring(L"Version: v") + kAppVersion;
+        std::wstring repoLabel = std::wstring(L"GitHub: ") + kRepoUrl + L"  (Copy)";
+        AppendMenuW(aboutSub, MF_STRING | MF_GRAYED, ID_TRAY_ABOUT_VERSION, verLabel.c_str());
+        AppendMenuW(aboutSub, MF_STRING | MF_ENABLED, ID_TRAY_ABOUT_REPO, repoLabel.c_str());
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(aboutSub), L"About");
+    }
+
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit");
 
     SetForegroundWindow(hwnd);
@@ -2747,6 +2768,31 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_TRAY_OPEN_LOG:
             if (!g_Log.Path().empty()) {
                 ShellExecuteW(hwnd, L"open", g_Log.Path().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        case ID_TRAY_ABOUT_REPO:
+            if (OpenClipboard(hwnd)) {
+                EmptyClipboard();
+                const size_t bytes = (wcslen(kRepoUrl) + 1) * sizeof(wchar_t);
+                HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if (hMem) {
+                    void* ptr = GlobalLock(hMem);
+                    if (ptr) {
+                        memcpy(ptr, kRepoUrl, bytes);
+                        GlobalUnlock(hMem);
+                        SetClipboardData(CF_UNICODETEXT, hMem);
+                    } else {
+                        GlobalFree(hMem);
+                    }
+                }
+                CloseClipboard();
+                NOTIFYICONDATAW tip = g_Nid;
+                tip.uFlags = NIF_INFO;
+                tip.dwInfoFlags = NIIF_INFO;
+                wcsncpy_s(tip.szInfoTitle, L"DS4Bridge", _TRUNCATE);
+                wcsncpy_s(tip.szInfo, L"Copied GitHub repository URL to clipboard.", _TRUNCATE);
+                Shell_NotifyIconW(NIM_MODIFY, &tip);
+                g_Log.Log(L"Copied repository URL to clipboard: %s", kRepoUrl);
             }
             break;
         case ID_TRAY_EXIT:

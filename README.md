@@ -36,6 +36,20 @@ No `.NET` runtime, no macro bloat, and no profile configuration required — wor
   - **Start with Windows:** Toggle autostart directly from the tray right-click menu
   - **Check / Install Required Drivers:** Built-in detection and installation for `ViGEmBus`, `HidHide`, and `usbip-win2` (bundled offline in the MSI and auto-cleaned after installation)
   - **Open Log / `--console` mode:** Live shared logging to `%LocalAppData%\DS4Bridge\ds4bridge.log`
+  - **About:** Displays the running build version (read-only) and copies the GitHub repository URL cleanly to the clipboard on click
+
+---
+
+## Screenshots
+
+### System Tray Controls & Audio Submenus
+![DS4Bridge Tray Menu](assets/screenshot-tray.png)
+
+### Windows Sound Output Selection
+![Windows Sound Output](assets/screenshot-audio.png)
+
+### Live 60 Hz Input Debugger
+![DS4Bridge Input Debugger](assets/screenshot-debugger.png)
 
 ---
 
@@ -81,7 +95,7 @@ flowchart LR
 ```
 
 ### 2. Install via MSI (Recommended) or PowerShell
-- **Option 1 (MSI Installer):** Double-click `dist\DS4Bridge.msi`. It checks whether `ViGEmBus` and `HidHide` are already installed, installs any missing drivers if the **Install Required Drivers** feature is checked, and includes **Start with Windows** and **Launch DS4Bridge now**.
+- **Option 1 (MSI Installer):** Double-click `dist\DS4Bridge.msi`. It checks whether `ViGEmBus`, `HidHide`, and `usbip-win2` are already installed, installs any missing drivers if the **Install Required Drivers** feature is checked (and deletes the temporary installers afterward), and includes **Start with Windows** and **Launch DS4Bridge now**.
 - **Option 2 (Admin PowerShell):**
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_app.ps1
@@ -114,11 +128,13 @@ DS4Bridge/
 ├── app/
 │   └── main.cpp               # Win32 tray app, multi-controller manager, HidHide auto-cloaking, ViGEmClient bridge
 ├── src/
+│   ├── AudioDsp.h / .c        # 48 kHz -> 32 kHz Kaiser polyphase FIR resampler & Audio EQ (Raw / Highs)
 │   ├── Crc32.h / Crc32.c      # IEEE 802.3 CRC-32 with BT 0xA1 / 0xA2 / 0xA3 transaction seeds
 │   ├── Ds4Descriptors.h       # DualShock 4 report constants & USB HID descriptor
 │   ├── Ds4Protocol.h / .c     # BT 0x11/0x05/0x01 <-> USB 0x01/0x02/0x05 & BT 0x17 audio report formatting
+│   ├── InputDebugger.h / .cpp # Lightweight 60 Hz GDI Input Debugger window (sticks, touchpad, IMU, hex)
 │   ├── SbcMini.h / .c         # Minimal Bluetooth A2DP SBC encoder (32 kHz, 8 subbands, 16 blocks, Joint Stereo)
-│   ├── Uac1Device.h / .c      # USB Audio Class 1.0 (32 kHz PCM) descriptors, Feature Unit controls & ring buffer
+│   ├── Uac1Device.h / .c      # USB Audio Class 1.0 (48/32 kHz dual-rate PCM) descriptors & ring buffer
 │   └── UsbipAudioServer.h/.cpp# Localhost USB/IP v1.1.1 server exposing per-controller Windows playback endpoints
 ├── installer/
 │   ├── DS4Bridge.wxs          # WiX v3 MSI definition (app, driver check/install, autostart features)
