@@ -1,6 +1,7 @@
 param(
     [ValidateSet("Debug", "Release")]
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,6 +51,17 @@ if ($sdkPkg -and $sdkX64Pkg) {
 
 $optFlags = if ($Configuration -eq "Debug") { "/Od /Zi /MTd" } else { "/O2 /MT" }
 
+$appVersion = $Version.Trim()
+if ([string]::IsNullOrWhiteSpace($appVersion)) {
+    $verFile = Join-Path $RootDir "VERSION"
+    if (Test-Path $verFile) {
+        $appVersion = (Get-Content $verFile -Raw).Trim()
+    }
+}
+if ([string]::IsNullOrWhiteSpace($appVersion)) {
+    $appVersion = "1.0.0"
+}
+
 $vigemInc = Join-Path $ViGEmDir "include"
 $vigemSrc = Join-Path $ViGEmDir "src"
 $outExe = Join-Path $DistDir "DS4BridgeApp.exe"
@@ -68,7 +80,7 @@ $cmds = @(
     "cl /nologo /c /W4 /WX $optFlags /DUNICODE /D_UNICODE $extraIncludes /I`"$SrcDir`" /Fo`"$ObjDir\Uac1Device.obj`" `"$SrcDir\Uac1Device.c`"",
     "cl /nologo /c /W4 /WX $optFlags /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $extraIncludes /I`"$SrcDir`" /Fo`"$ObjDir\UsbipAudioServer.obj`" `"$SrcDir\UsbipAudioServer.cpp`"",
     "cl /nologo /c /W4 /WX $optFlags /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $extraIncludes /I`"$SrcDir`" /Fo`"$ObjDir\InputDebugger.obj`" `"$SrcDir\InputDebugger.cpp`"",
-    "cl /nologo /c /W4 /WX $optFlags /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $extraIncludes /I`"$vigemInc`" /I`"$SrcDir`" /Fo`"$ObjDir\main.obj`" `"$AppDir\main.cpp`"",
+    "cl /nologo /c /W4 /WX $optFlags /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDS4BRIDGE_VERSION=$appVersion $extraIncludes /I`"$vigemInc`" /I`"$SrcDir`" /Fo`"$ObjDir\main.obj`" `"$AppDir\main.cpp`"",
     "link /nologo /SUBSYSTEM:WINDOWS /OUT:`"$outExe`" $extraLibs `"$ObjDir\app.res`" `"$ObjDir\ViGEmClient.obj`" `"$ObjDir\Crc32.obj`" `"$ObjDir\Ds4Protocol.obj`" `"$ObjDir\SbcMini.obj`" `"$ObjDir\AudioDsp.obj`" `"$ObjDir\Uac1Device.obj`" `"$ObjDir\UsbipAudioServer.obj`" `"$ObjDir\InputDebugger.obj`" `"$ObjDir\main.obj`" hid.lib setupapi.lib user32.lib gdi32.lib shell32.lib ole32.lib advapi32.lib urlmon.lib winmm.lib bthprops.lib ws2_32.lib",
     "cl /nologo /W4 /WX /MT $extraIncludes /Fo`"$ObjDir\\`" /Fe:`"$testExe`" `"$TestDir\test_protocol.c`" `"$SrcDir\Crc32.c`" `"$SrcDir\Ds4Protocol.c`" `"$SrcDir\SbcMini.c`" `"$SrcDir\AudioDsp.c`" `"$SrcDir\Uac1Device.c`"",
     "`"$testExe`""
